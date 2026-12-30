@@ -1,0 +1,49 @@
+export type SymbolTicker = 'SPY' | 'QQQ';
+
+export type Timeframe = '1m' | '5m';
+
+export type GexRegime = '+GEX' | '-GEX';
+
+export type DataSource = 'delayed_api' | 'mock';
+
+export interface GexLevels {
+  cw_0dte: number;
+  cw_all: number;
+  zero_gamma: number;
+  pw_0dte: number;
+}
+
+export interface MarketStructure {
+  pmh: number;
+  pml: number;
+  pdh: number;
+  pdl: number;
+  open: number;
+  orb5h: number;
+  orb5l: number;
+}
+
+export type MarketStructureKey = keyof MarketStructure;
+
+export interface GexData {
+  symbol: SymbolTicker;
+  spot: number;
+  net_gex: number;
+  regime: GexRegime;
+  levels: GexLevels;
+  market_structure: MarketStructure;
+  source: DataSource;
+  updated_at: string;
+  /** True when the Python backend was unreachable and local fallback data was used. */
+  localFallback?: boolean;
+}
+
+export interface OhlcBar {
+  /** Unix timestamp in seconds (UTCTimestamp). */
+  time: number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+}
