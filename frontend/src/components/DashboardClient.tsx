@@ -3,12 +3,14 @@
 import dynamic from 'next/dynamic';
 import { useCallback, useEffect, useRef, useState } from 'react';
 
+import { NewsDock } from '@/components/NewsDock';
 import { StatusHeader } from '@/components/StatusHeader';
 import { StructureToolbar } from '@/components/StructureToolbar';
 import {
   fetchCandlesData,
   fetchGexData,
   fetchLatestCandles,
+  fetchLiveNews,
   getLocalFallbackCandles,
   getLocalFallbackGex,
 } from '@/lib/api';
@@ -17,6 +19,7 @@ import type {
   CandlesData,
   GexData,
   MarketStructureKey,
+  NewsFeedData,
   OhlcBar,
   SymbolTicker,
   Timeframe,
@@ -45,7 +48,35 @@ const DEFAULT_STRUCTURE_VISIBILITY: Record<MarketStructureKey, boolean> = {
 };
 
 const CANDLE_POLL_MS = 5_000;
+const NEWS_POLL_MS = 45_000;
 const GEX_POLL_MS = 60_000;
+
+const WATCHLIST_STORAGE_KEY = 'gex_news_watchlist_v1';
+const DEFAULT_NEWS_WATCHLIST: string[] = [
+  'SPY',
+  'QQQ',
+  'NVDA',
+  'TSLA',
+  'AMD',
+  'AAPL',
+  'MSFT',
+  'META',
+  'GOOGL',
+  'AMZN',
+  'INTC',
+  'MU',
+  'SMH',
+  'BTC',
+];
+
+function parseTickersInput(raw: string): string[] {
+  const tokens = raw
+    .toUpperCase()
+    .split(/[\s,;]+/)
+    .map((t) => t.replace(/^\$/, '').trim())
+    .filter((t) => /^[A-Z0-9.\-]{1,8}$/.test(t));
+  return Array.from(new Set(tokens));
+}
 
 export function DashboardClient() {
   const [symbol, setSymbol] = useState<SymbolTicker>('SPY');
@@ -54,6 +85,11 @@ export function DashboardClient() {
   const [candles, setCandles] = useState<CandlesData>(() =>
     getLocalFallbackCandles('SPY', '5m'),
   );
+  const [newsWatchlist, setNewsWatchlist] = useState<string[]>(
+    DEFAULT_NEWS_WATCHLIST,
+  );
+  const [news, setNews] = useState<NewsFeedData | null>(null);
+  const [isNewsLoading, setIsNewsLoading] = useState<boolean>(true);
   const [latestUpdate, setLatestUpdate] = useState<CandleTickBatch | null>(null);
   const [latestBar, setLatestBar] = useState<OhlcBar | null>(null);
   const [lastTickAt, setLastTickAt] = useState<string | null>(null);
@@ -67,6 +103,79 @@ export function DashboardClient() {
   const tickSeqRef = useRef<number>(0);
   const candlePollInFlightRef = useRef<boolean>(false);
   const gexPollInFlightRef = useRef<boolean>(false);
+  const newsPollInFlightRef = useRef<boolean>(false);
+
+  // Hydrate saved news watchlist from localStorage on client mount
+  useEffect(() => {
+    try {
+      const saved = window.localStorage.getItem(WATCHLIST_STORAGE_KEY);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          const valid = parsed.filter(
+            (item): item is string =>
+              typeof item === 'string' && /^[A-Z0-9.\-]{1,8}$/.test(item),
+          );
+          if (valid.length > 0) {
+            setNewsWatchlist(valid);
+          }
+        }
+      }
+    } catch {
+      // Ignore storage errors
+    }
+  }, []);
+
+  const loadNews = useCallback(
+    async (tickers: string[], signal?: AbortSignal) => {
+      if (newsPollInFlightRef.current) return;
+      newsPollInFlightRef.current = true;
+      try {
+        const result = await fetchLiveNews(70, tickers, signal);
+        if (!signal?.aborted && result) {
+          setNews(result);
+        }
+      } finally {
+        newsPollInFlightRef.current = false;
+        if (!signal?.aborted) {
+          setIsNewsLoading(false);
+        }
+      }
+    },
+    [],
+  );
+
+  const handleAddNewsTickers = useCallback((rawInput: string) => {
+    const incoming = parseTickersInput(rawInput);
+    if (incoming.length === 0) return;
+    setNewsWatchlist((prev) => {
+      const merged = Array.from(new Set([...incoming, ...prev])).slice(0, 20);
+      try {
+        window.localStorage.setItem(
+          WATCHLIST_STORAGE_KEY,
+          JSON.stringify(merged),
+        );
+      } catch {
+        // Ignore storage errors
+      }
+      return merged;
+    });
+  }, []);
+
+  const handleRemoveNewsTicker = useCallback((ticker: string) => {
+    setNewsWatchlist((prev) => {
+      const next = prev.filter((item) => item !== ticker);
+      try {
+        window.localStorage.setItem(
+          WATCHLIST_STORAGE_KEY,
+          JSON.stringify(next),
+        );
+      } catch {
+        // Ignore storage errors
+      }
+      return next;
+    });
+  }, []);
 
   const loadMarketData = useCallback(
     async (
@@ -121,6 +230,15 @@ export function DashboardClient() {
       controller.abort();
     };
   }, [symbol, timeframe, loadMarketData]);
+
+  // Fetch live news on mount and whenever watchlist tickers change
+  useEffect(() => {
+    const controller = new AbortController();
+    void loadNews(newsWatchlist, controller.signal);
+    return () => {
+      controller.abort();
+    };
+  }, [newsWatchlist, loadNews]);
 
   // Smart polling: 5s incremental candle ticks (series.update) + 60s GEX refresh.
   // Automatically pauses when the browser tab is hidden and catches up on return.
@@ -189,6 +307,15 @@ export function DashboardClient() {
       void pollLatestCandles();
     }, CANDLE_POLL_MS);
 
+    const newsTimer = setInterval(() => {
+      if (
+        !cancelled &&
+        (typeof document === 'undefined' || document.visibilityState !== 'hidden')
+      ) {
+        void loadNews(newsWatchlist, controller.signal);
+      }
+    }, NEWS_POLL_MS);
+
     const gexTimer = setInterval(() => {
       void pollGex();
     }, GEX_POLL_MS);
@@ -196,6 +323,7 @@ export function DashboardClient() {
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'visible') {
         void pollLatestCandles();
+        void loadNews(newsWatchlist, controller.signal);
       }
     };
     document.addEventListener('visibilitychange', handleVisibilityChange);
@@ -204,10 +332,11 @@ export function DashboardClient() {
       cancelled = true;
       controller.abort();
       clearInterval(candleTimer);
+      clearInterval(newsTimer);
       clearInterval(gexTimer);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
-  }, [symbol, timeframe, livePolling]);
+  }, [symbol, timeframe, livePolling, newsWatchlist, loadNews]);
 
   const handleToggleLine = useCallback((key: MarketStructureKey) => {
     setEnabledStructure((prev) => ({
@@ -242,7 +371,10 @@ export function DashboardClient() {
         onSymbolChange={setSymbol}
         onTimeframeChange={setTimeframe}
         onToggleLivePolling={() => setLivePolling((prev) => !prev)}
-        onRefresh={() => void loadMarketData(symbol, timeframe)}
+        onRefresh={() => {
+          void loadMarketData(symbol, timeframe);
+          void loadNews(newsWatchlist);
+        }}
       />
 
       <StructureToolbar
@@ -263,6 +395,15 @@ export function DashboardClient() {
           onCrosshairBar={setHoveredBar}
         />
       </section>
+
+      <NewsDock
+        news={news}
+        watchlist={newsWatchlist}
+        isLoading={isNewsLoading}
+        livePolling={livePolling}
+        onAddTickers={handleAddNewsTickers}
+        onRemoveTicker={handleRemoveNewsTicker}
+      />
     </main>
   );
 }

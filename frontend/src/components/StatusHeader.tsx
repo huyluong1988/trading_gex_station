@@ -15,6 +15,19 @@ interface StatusHeaderProps {
   onRefresh: () => void;
 }
 
+const EST_CLOCK_FMT = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'America/New_York',
+  hour: 'numeric',
+  minute: '2-digit',
+  second: '2-digit',
+  hour12: true,
+  timeZoneName: 'short',
+});
+
+function formatEstClock(iso: string): string {
+  return EST_CLOCK_FMT.format(new Date(iso));
+}
+
 function formatPrice(value: number): string {
   return `$${value.toFixed(2)}`;
 }
@@ -184,7 +197,7 @@ export function StatusHeader({
           title={
             livePolling
               ? lastTickAt
-                ? `Smart polling active (5s candles / 60s GEX) · Last tick ${new Date(lastTickAt).toLocaleTimeString()}`
+                ? `Smart polling active (5s candles / 60s GEX) · Last tick ${formatEstClock(lastTickAt)}`
                 : 'Smart polling active (5s candles / 60s GEX · auto-pauses when tab is hidden)'
               : 'Smart polling paused — click to resume'
           }
@@ -206,7 +219,7 @@ export function StatusHeader({
           title={
             gex.localFallback
               ? 'Backend unreachable — using local fallback mock levels'
-              : `Updated ${new Date(gex.updated_at).toLocaleTimeString()}`
+              : `Updated ${formatEstClock(gex.updated_at)}`
           }
           className={`inline-flex items-center gap-1.5 rounded border px-2 py-0.5 font-mono text-[11px] font-medium ${
             isDelayed

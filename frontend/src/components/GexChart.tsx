@@ -37,16 +37,27 @@ interface GexChartProps {
   onCrosshairBar?: (bar: OhlcBar | null) => void;
 }
 
-const NY_TIME_FORMATTER = new Intl.DateTimeFormat('en-US', {
+const NY_AXIS_TIME_FORMATTER = new Intl.DateTimeFormat('en-US', {
   timeZone: 'America/New_York',
-  hour: '2-digit',
+  hour: 'numeric',
   minute: '2-digit',
-  hour12: false,
+  hour12: true,
 });
 
-function formatEtTime(time: Time): string {
+const NY_CROSSHAIR_TIME_FORMATTER = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'America/New_York',
+  hour: 'numeric',
+  minute: '2-digit',
+  hour12: true,
+  timeZoneName: 'short',
+});
+
+function formatEstTime(time: Time, includeZone = false): string {
   if (typeof time === 'number') {
-    return NY_TIME_FORMATTER.format(new Date(time * 1000));
+    const formatter = includeZone
+      ? NY_CROSSHAIR_TIME_FORMATTER
+      : NY_AXIS_TIME_FORMATTER;
+    return formatter.format(new Date(time * 1000));
   }
   if (typeof time === 'string') {
     return time;
@@ -123,10 +134,10 @@ export function GexChart({
         secondsVisible: false,
         rightOffset: 8,
         barSpacing: 9,
-        tickMarkFormatter: (time: Time) => formatEtTime(time),
+        tickMarkFormatter: (time: Time) => formatEstTime(time, false),
       },
       localization: {
-        timeFormatter: (time: Time) => `${formatEtTime(time)} ET`,
+        timeFormatter: (time: Time) => formatEstTime(time, true),
         priceFormatter: (price: number) => `$${price.toFixed(2)}`,
       },
     });

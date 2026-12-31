@@ -14,6 +14,7 @@ from data_provider import (
     fetch_gex_data,
     fetch_latest_candles,
 )
+from news_provider import NewsSourceId, fetch_live_news, normalize_tickers
 
 SUPPORTED_SYMBOLS = {"SPY", "QQQ"}
 SUPPORTED_TIMEFRAMES = {"1m", "5m"}
@@ -74,6 +75,24 @@ class LatestCandlesResponse(BaseModel):
     bars: List[CandleBar]
     spot: float
     source: Literal["delayed_api", "mock"]
+    updated_at: str
+
+
+class NewsItem(BaseModel):
+    id: str
+    title: str
+    url: str
+    source: NewsSourceId
+    source_label: str
+    published_at: str
+    timestamp: int
+    is_breaking: bool
+    tickers: List[str] = Field(default_factory=list)
+
+
+class NewsResponse(BaseModel):
+    items: List[NewsItem]
+    sources_online: List[str]
     updated_at: str
 
 
@@ -235,5 +254,35 @@ async def get_latest_candles(
         ],
         spot=payload.spot,
         source=payload.source,
+        updated_at=payload.updated_at,
+    )
+
+
+@app.get("/api/news", response_model=NewsResponse)
+async def get_news(
+    limit: int = Query(default=60, ge=5, le=120, description="Max headlines to return"),
+    tickers: Optional[str] = Query(
+        default=None,
+        description="Optional comma/space-separated watchlist tickers (e.g. SPY,QQQ,NVDA,TSLA)",
+    ),
+) -> NewsResponse:
+    watched = normalize_tickers(tickers)
+    payload = await fetch_live_news(limit=limit, tickers=watched)
+    return NewsResponse(
+        items=[
+            NewsItem(
+                id=item.id,
+                title=item.title,
+                url=item.url,
+                source=item.source,
+                source_label=item.source_label,
+                published_at=item.published_at,
+                timestamp=item.timestamp,
+                is_breaking=item.is_breaking,
+                tickers=list(item.tickers),
+            )
+            for item in payload.items
+        ],
+        sources_online=payload.sources_online,
         updated_at=payload.updated_at,
     )

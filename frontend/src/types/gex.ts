@@ -70,3 +70,23 @@ export interface CandleTickBatch {
   seq: number;
   bars: OhlcBar[];
 }
+
+export type NewsSourceId = 'financialjuice' | 'cnbc' | 'marketwatch' | 'yahoo';
+
+export interface NewsItem {
+  id: string;
+  title: string;
+  url: string;
+  source: NewsSourceId;
+  source_label: string;
+  published_at: string;
+  timestamp: number;
+  is_breaking: boolean;
+  tickers: string[];
+}
+
+export interface NewsFeedData {
+  items: NewsItem[];
+  sources_online: string[];
+  updated_at: string;
+}
