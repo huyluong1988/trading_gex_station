@@ -25,6 +25,15 @@ export interface MarketStructure {
 
 export type MarketStructureKey = keyof MarketStructure;
 
+export type GexProfileMode = '0dte' | 'all';
+
+export interface StrikeGexPoint {
+  strike: number;
+  net_gex: number;
+  call_gex: number;
+  put_gex: number;
+}
+
 export interface GexData {
   symbol: SymbolTicker;
   spot: number;
@@ -32,6 +41,8 @@ export interface GexData {
   regime: GexRegime;
   levels: GexLevels;
   market_structure: MarketStructure;
+  profile_0dte: StrikeGexPoint[];
+  profile_all: StrikeGexPoint[];
   source: DataSource;
   updated_at: string;
   /** True when the Python backend was unreachable and local fallback data was used. */

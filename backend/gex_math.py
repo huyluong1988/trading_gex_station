@@ -53,6 +53,16 @@ class OptionContract:
 
 
 @dataclass(frozen=True)
+class StrikeGexPoint:
+    """Aggregated Call, Put, and Net GEX at a single option strike."""
+
+    strike: float
+    net_gex: float
+    call_gex: float
+    put_gex: float
+
+
+@dataclass(frozen=True)
 class GexCalculationResult:
     """Aggregated GEX summary and key dealer hedging levels."""
 
@@ -63,6 +73,8 @@ class GexCalculationResult:
     cw_all: float
     zero_gamma: float
     pw_0dte: float
+    profile_0dte: Tuple[StrikeGexPoint, ...] = ()
+    profile_all: Tuple[StrikeGexPoint, ...] = ()
 
 
 def calculate_contract_gex(
@@ -187,12 +199,54 @@ def find_zero_gamma(net_by_strike: Dict[float, float], spot: float) -> float:
     return round(best_strike, 2)
 
 
+def _build_strike_profile(
+    net_by_strike: Dict[float, float],
+    call_by_strike: Dict[float, float],
+    put_by_strike: Dict[float, float],
+    spot: float,
+    window_pct: float = 0.05,
+) -> Tuple[StrikeGexPoint, ...]:
+    """
+    Build a sorted list of near-spot strike GEX points for chart profile rendering,
+    filtering out near-zero far-OTM noise.
+    """
+    lower = spot * (1.0 - window_pct)
+    upper = spot * (1.0 + window_pct)
+    strikes = sorted(
+        k
+        for k in (set(net_by_strike) | set(call_by_strike) | set(put_by_strike))
+        if lower <= k <= upper
+    )
+    if not strikes:
+        return ()
+
+    points: List[StrikeGexPoint] = []
+    max_abs = max((abs(net_by_strike.get(k, 0.0)) for k in strikes), default=0.0)
+    min_threshold = max_abs * 0.005 if max_abs > 0 else 0.0
+
+    for strike in strikes:
+        net_val = round(net_by_strike.get(strike, 0.0), 2)
+        call_val = round(call_by_strike.get(strike, 0.0), 2)
+        put_val = round(put_by_strike.get(strike, 0.0), 2)
+        if abs(net_val) < min_threshold and abs(call_val) < min_threshold and abs(put_val) < min_threshold:
+            continue
+        points.append(
+            StrikeGexPoint(
+                strike=round(strike, 2),
+                net_gex=net_val,
+                call_gex=call_val,
+                put_gex=put_val,
+            )
+        )
+    return tuple(points)
+
+
 def compute_gex_snapshot(
     contracts: List[OptionContract],
     spot: float,
 ) -> GexCalculationResult:
-    """Compute Net GEX, dealer regime, Call Walls, Put Wall, and Zero Gamma."""
-    all_net, all_calls, _ = aggregate_gex_by_strike(contracts, spot)
+    """Compute Net GEX, dealer regime, Call Walls, Put Wall, Zero Gamma, and strike profiles."""
+    all_net, all_calls, all_puts = aggregate_gex_by_strike(contracts, spot)
     contracts_0dte = [c for c in contracts if c.is_0dte]
     if not contracts_0dte:
         contracts_0dte = contracts
@@ -207,6 +261,9 @@ def compute_gex_snapshot(
     pw_0dte = find_put_wall(puts_0dte, net_0dte, spot)
     zero_gamma = find_zero_gamma(all_net, spot)
 
+    profile_0dte = _build_strike_profile(net_0dte, calls_0dte, puts_0dte, spot)
+    profile_all = _build_strike_profile(all_net, all_calls, all_puts, spot)
+
     return GexCalculationResult(
         spot=round(spot, 2),
         net_gex=net_gex,
@@ -215,4 +272,6 @@ def compute_gex_snapshot(
         cw_all=cw_all,
         zero_gamma=zero_gamma,
         pw_0dte=pw_0dte,
+        profile_0dte=profile_0dte,
+        profile_all=profile_all,
     )

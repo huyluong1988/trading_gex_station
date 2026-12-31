@@ -18,6 +18,7 @@ import type {
   CandleTickBatch,
   CandlesData,
   GexData,
+  GexProfileMode,
   MarketStructureKey,
   NewsFeedData,
   OhlcBar,
@@ -98,6 +99,8 @@ export function DashboardClient() {
   const [enabledStructure, setEnabledStructure] = useState<
     Record<MarketStructureKey, boolean>
   >(DEFAULT_STRUCTURE_VISIBILITY);
+  const [showGexProfile, setShowGexProfile] = useState<boolean>(true);
+  const [gexProfileMode, setGexProfileMode] = useState<GexProfileMode>('all');
   const [hoveredBar, setHoveredBar] = useState<OhlcBar | null>(null);
 
   const tickSeqRef = useRef<number>(0);
@@ -380,9 +383,13 @@ export function DashboardClient() {
       <StructureToolbar
         structure={gex.market_structure}
         enabledLines={enabledStructure}
+        showGexProfile={showGexProfile}
+        gexProfileMode={gexProfileMode}
         hoveredBar={hoveredBar ?? latestBar ?? bars[bars.length - 1] ?? null}
         onToggleLine={handleToggleLine}
         onSetAll={handleSetAllStructure}
+        onToggleGexProfile={() => setShowGexProfile((prev) => !prev)}
+        onGexProfileModeChange={setGexProfileMode}
       />
 
       <section className="relative flex min-h-0 flex-1 flex-col">
@@ -391,6 +398,8 @@ export function DashboardClient() {
           latestUpdate={latestUpdate}
           orb5StartTime={candles.orb5_start_time}
           gex={gex}
+          showGexProfile={showGexProfile}
+          gexProfileMode={gexProfileMode}
           enabledStructure={enabledStructure}
           onCrosshairBar={setHoveredBar}
         />

@@ -37,6 +37,13 @@ class MarketStructure(BaseModel):
     orb5l: float = Field(..., description="5-Minute Opening Range Low")
 
 
+class StrikeGexItem(BaseModel):
+    strike: float
+    net_gex: float
+    call_gex: float
+    put_gex: float
+
+
 class GexResponse(BaseModel):
     symbol: SupportedSymbol
     spot: float
@@ -44,6 +51,8 @@ class GexResponse(BaseModel):
     regime: Literal["+GEX", "-GEX"]
     levels: GexLevels
     market_structure: MarketStructure
+    profile_0dte: List[StrikeGexItem] = Field(default_factory=list)
+    profile_all: List[StrikeGexItem] = Field(default_factory=list)
     source: Literal["delayed_api", "mock"]
     updated_at: str
 
@@ -153,6 +162,24 @@ async def get_gex(
             orb5h=payload.market_structure.orb5h,
             orb5l=payload.market_structure.orb5l,
         ),
+        profile_0dte=[
+            StrikeGexItem(
+                strike=p.strike,
+                net_gex=p.net_gex,
+                call_gex=p.call_gex,
+                put_gex=p.put_gex,
+            )
+            for p in payload.calculation.profile_0dte
+        ],
+        profile_all=[
+            StrikeGexItem(
+                strike=p.strike,
+                net_gex=p.net_gex,
+                call_gex=p.call_gex,
+                put_gex=p.put_gex,
+            )
+            for p in payload.calculation.profile_all
+        ],
         source=payload.source,
         updated_at=payload.updated_at,
     )

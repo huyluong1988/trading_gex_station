@@ -1,6 +1,11 @@
 'use client';
 
-import type { MarketStructure, MarketStructureKey, OhlcBar } from '@/types/gex';
+import type {
+  GexProfileMode,
+  MarketStructure,
+  MarketStructureKey,
+  OhlcBar,
+} from '@/types/gex';
 
 export interface StructureLineMeta {
   key: MarketStructureKey;
@@ -22,17 +27,25 @@ export const STRUCTURE_LINES: StructureLineMeta[] = [
 interface StructureToolbarProps {
   structure: MarketStructure;
   enabledLines: Record<MarketStructureKey, boolean>;
+  showGexProfile: boolean;
+  gexProfileMode: GexProfileMode;
   hoveredBar: OhlcBar | null;
   onToggleLine: (key: MarketStructureKey) => void;
   onSetAll: (enabled: boolean) => void;
+  onToggleGexProfile: () => void;
+  onGexProfileModeChange: (mode: GexProfileMode) => void;
 }
 
 export function StructureToolbar({
   structure,
   enabledLines,
+  showGexProfile,
+  gexProfileMode,
   hoveredBar,
   onToggleLine,
   onSetAll,
+  onToggleGexProfile,
+  onGexProfileModeChange,
 }: StructureToolbarProps) {
   const allEnabled = STRUCTURE_LINES.every((line) => enabledLines[line.key]);
 
@@ -80,6 +93,57 @@ export function StructureToolbar({
             </button>
           );
         })}
+
+        <div className="mx-1 hidden h-3.5 w-px bg-slate-800 sm:block" />
+
+        {/* Horizontal Net GEX Strike Profile Controls */}
+        <button
+          type="button"
+          onClick={onToggleGexProfile}
+          title="Toggle horizontal Net GEX-by-strike profile on right edge of chart"
+          className={`inline-flex items-center gap-1.5 rounded border px-2 py-0.5 font-mono text-[10px] font-medium transition-colors ${
+            showGexProfile
+              ? 'border-cyan-500/45 bg-cyan-500/15 text-cyan-200'
+              : 'border-slate-800 bg-transparent text-slate-500 hover:border-slate-700 hover:text-slate-300'
+          }`}
+        >
+          <span className="inline-flex items-center gap-0.5" aria-hidden="true">
+            <span className="h-2 w-1 rounded-sm bg-cyan-400" />
+            <span className="h-2 w-1 rounded-sm bg-rose-400" />
+          </span>
+          <span>GEX Profile</span>
+        </button>
+
+        {showGexProfile && (
+          <div
+            className="inline-flex rounded border border-slate-800 bg-[#090c12] p-0.5"
+            role="group"
+            aria-label="GEX profile expiration mode"
+          >
+            {(
+              [
+                { id: '0dte', label: '0DTE' },
+                { id: 'all', label: 'ALL' },
+              ] as const
+            ).map((opt) => {
+              const active = gexProfileMode === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => onGexProfileModeChange(opt.id)}
+                  className={`rounded px-1.5 py-0 font-mono text-[10px] font-medium transition-colors ${
+                    active
+                      ? 'bg-slate-800 text-cyan-200'
+                      : 'text-slate-500 hover:text-slate-300'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+        )}
       </div>
 
       {/* Right: Crosshair OHLC Readout */}

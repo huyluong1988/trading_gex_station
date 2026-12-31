@@ -17,15 +17,18 @@ import type {
   Time,
   UTCTimestamp,
 } from 'lightweight-charts';
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
 import { STRUCTURE_LINES } from '@/components/StructureToolbar';
+import { GexProfilePrimitive } from '@/lib/gexProfilePrimitive';
 import { OrbBandPrimitive } from '@/lib/orbBandPrimitive';
 import type {
   CandleTickBatch,
   GexData,
+  GexProfileMode,
   MarketStructureKey,
   OhlcBar,
+  StrikeGexPoint,
 } from '@/types/gex';
 
 interface GexChartProps {
@@ -33,8 +36,25 @@ interface GexChartProps {
   latestUpdate: CandleTickBatch | null;
   orb5StartTime: number | null;
   gex: GexData;
+  showGexProfile: boolean;
+  gexProfileMode: GexProfileMode;
   enabledStructure: Record<MarketStructureKey, boolean>;
   onCrosshairBar?: (bar: OhlcBar | null) => void;
+}
+
+function formatCompactDollars(value: number): string {
+  const abs = Math.abs(value);
+  const sign = value >= 0 ? '+' : '-';
+  if (abs >= 1_000_000_000) {
+    return `${sign}$${(abs / 1_000_000_000).toFixed(2)}B`;
+  }
+  if (abs >= 1_000_000) {
+    return `${sign}$${(abs / 1_000_000).toFixed(1)}M`;
+  }
+  if (abs >= 1_000) {
+    return `${sign}$${(abs / 1_000).toFixed(0)}K`;
+  }
+  return `${sign}$${abs.toFixed(0)}`;
 }
 
 const NY_AXIS_TIME_FORMATTER = new Intl.DateTimeFormat('en-US', {
@@ -70,6 +90,8 @@ export function GexChart({
   latestUpdate,
   orb5StartTime,
   gex,
+  showGexProfile,
+  gexProfileMode,
   enabledStructure,
   onCrosshairBar,
 }: GexChartProps) {
@@ -78,14 +100,27 @@ export function GexChart({
   const candleSeriesRef = useRef<ISeriesApi<'Candlestick'> | null>(null);
   const volumeSeriesRef = useRef<ISeriesApi<'Histogram'> | null>(null);
   const orbBandRef = useRef<OrbBandPrimitive | null>(null);
+  const gexProfileRef = useRef<GexProfilePrimitive | null>(null);
   const priceLinesRef = useRef<IPriceLine[]>([]);
   const barsByTimeRef = useRef<Map<number, OhlcBar>>(new Map());
+  const activeProfileRef = useRef<StrikeGexPoint[]>([]);
+  const showProfileRef = useRef<boolean>(showGexProfile);
   const lastBarTimeRef = useRef<number | null>(null);
   const onCrosshairRef = useRef(onCrosshairBar);
+
+  const [hoveredStrikePoint, setHoveredStrikePoint] =
+    useState<StrikeGexPoint | null>(null);
 
   useEffect(() => {
     onCrosshairRef.current = onCrosshairBar;
   }, [onCrosshairBar]);
+
+  useEffect(() => {
+    showProfileRef.current = showGexProfile;
+    if (!showGexProfile) {
+      setHoveredStrikePoint(null);
+    }
+  }, [showGexProfile]);
 
   // 1. Create chart, series, and ORB5 shaded band primitive once on mount.
   useEffect(() => {
@@ -164,6 +199,13 @@ export function GexChart({
     });
     candleSeries.attachPrimitive(orbBand);
 
+    const gexProfile = new GexProfilePrimitive({
+      visible: false,
+      points: [],
+      hoveredStrike: null,
+    });
+    candleSeries.attachPrimitive(gexProfile);
+
     const volumeSeries = chart.addSeries(HistogramSeries, {
       priceFormat: { type: 'volume' },
       priceScaleId: '',
@@ -179,23 +221,61 @@ export function GexChart({
     });
 
     chart.subscribeCrosshairMove((param) => {
-      if (!onCrosshairRef.current) return;
-      if (!param.time || typeof param.time !== 'number') {
-        onCrosshairRef.current(null);
+      // Update crosshair candle bar readout
+      if (onCrosshairRef.current) {
+        if (!param.time || typeof param.time !== 'number') {
+          onCrosshairRef.current(null);
+        } else {
+          const matched = barsByTimeRef.current.get(param.time) ?? null;
+          onCrosshairRef.current(matched);
+        }
+      }
+
+      // Highlight nearest strike in the GEX profile on vertical pointer move
+      if (!showProfileRef.current || !param.point || activeProfileRef.current.length === 0) {
+        gexProfileRef.current?.setHoveredStrike(null);
+        setHoveredStrikePoint(null);
         return;
       }
-      const matched = barsByTimeRef.current.get(param.time) ?? null;
-      onCrosshairRef.current(matched);
+
+      const pointerPrice = candleSeries.coordinateToPrice(param.point.y);
+      if (pointerPrice === null) {
+        gexProfileRef.current?.setHoveredStrike(null);
+        setHoveredStrikePoint(null);
+        return;
+      }
+
+      let nearest: StrikeGexPoint | null = null;
+      let minDist = Infinity;
+      for (const pt of activeProfileRef.current) {
+        const dist = Math.abs(pt.strike - pointerPrice);
+        if (dist < minDist) {
+          minDist = dist;
+          nearest = pt;
+        }
+      }
+
+      // Only snap when cursor is reasonably close to a strike (within $1.25)
+      if (nearest && minDist <= 1.25) {
+        gexProfileRef.current?.setHoveredStrike(nearest.strike);
+        setHoveredStrikePoint(nearest);
+      } else {
+        gexProfileRef.current?.setHoveredStrike(null);
+        setHoveredStrikePoint(null);
+      }
     });
 
     chartRef.current = chart;
     candleSeriesRef.current = candleSeries;
     volumeSeriesRef.current = volumeSeries;
     orbBandRef.current = orbBand;
+    gexProfileRef.current = gexProfile;
 
     return () => {
+      candleSeries.detachPrimitive(gexProfile);
       candleSeries.detachPrimitive(orbBand);
       priceLinesRef.current = [];
+      gexProfileRef.current = null;
       orbBandRef.current = null;
       candleSeriesRef.current = null;
       volumeSeriesRef.current = null;
@@ -375,7 +455,18 @@ export function GexChart({
       labelColor: 'rgba(94, 234, 212, 0.85)',
       label: `ORB 5m  ${gex.market_structure.orb5l.toFixed(2)} – ${gex.market_structure.orb5h.toFixed(2)}`,
     });
-  }, [gex, enabledStructure, orb5StartTime]);
+
+    // Update horizontal Net GEX-by-strike profile primitive
+    const activeProfile =
+      gexProfileMode === '0dte' ? gex.profile_0dte : gex.profile_all;
+    activeProfileRef.current = activeProfile;
+    gexProfileRef.current?.applyOptions({
+      visible: showGexProfile && activeProfile.length > 0,
+      points: activeProfile,
+      hoveredStrike: null,
+    });
+    setHoveredStrikePoint(null);
+  }, [gex, enabledStructure, orb5StartTime, showGexProfile, gexProfileMode]);
 
   return (
     <div className="relative h-full w-full flex-1 overflow-hidden">
@@ -384,6 +475,32 @@ export function GexChart({
         className="h-full w-full"
         aria-label={`${gex.symbol} intraday candlestick chart with GEX levels`}
       />
+
+      {/* Floating Strike Net GEX Readout Chip on Vertical Hover */}
+      {showGexProfile && hoveredStrikePoint && (
+        <div className="pointer-events-none absolute left-3 top-2.5 z-10 flex items-center gap-2 rounded border border-slate-700/80 bg-[#0d111a]/90 px-2.5 py-1 font-mono text-[11px] shadow-md backdrop-blur-sm">
+          <span className="text-[10px] uppercase tracking-wider text-slate-400">
+            {gexProfileMode === '0dte' ? '0DTE' : 'ALL'} Strike
+          </span>
+          <span className="font-bold text-slate-100">
+            ${hoveredStrikePoint.strike.toFixed(2)}
+          </span>
+          <span className="text-slate-600">·</span>
+          <span
+            className={`font-semibold ${
+              hoveredStrikePoint.net_gex >= 0
+                ? 'text-cyan-300'
+                : 'text-rose-300'
+            }`}
+          >
+            Net {formatCompactDollars(hoveredStrikePoint.net_gex)}
+          </span>
+          <span className="hidden text-[10px] text-slate-400 sm:inline">
+            (C {formatCompactDollars(hoveredStrikePoint.call_gex)} / P{' '}
+            {formatCompactDollars(hoveredStrikePoint.put_gex)})
+          </span>
+        </div>
+      )}
     </div>
   );
 }
