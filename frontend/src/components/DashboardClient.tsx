@@ -1,13 +1,18 @@
 'use client';
 
 import dynamic from 'next/dynamic';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 
 import { StatusHeader } from '@/components/StatusHeader';
 import { StructureToolbar } from '@/components/StructureToolbar';
-import { fetchGexData, getLocalFallbackGex } from '@/lib/api';
-import { getMockCandles } from '@/lib/mockCandles';
+import {
+  fetchCandlesData,
+  fetchGexData,
+  getLocalFallbackCandles,
+  getLocalFallbackGex,
+} from '@/lib/api';
 import type {
+  CandlesData,
   GexData,
   MarketStructureKey,
   OhlcBar,
@@ -30,8 +35,8 @@ const GexChart = dynamic(
 const DEFAULT_STRUCTURE_VISIBILITY: Record<MarketStructureKey, boolean> = {
   pmh: true,
   pml: true,
-  pdh: false,
-  pdl: false,
+  pdh: true,
+  pdl: true,
   open: true,
   orb5h: true,
   orb5l: true,
@@ -41,22 +46,45 @@ export function DashboardClient() {
   const [symbol, setSymbol] = useState<SymbolTicker>('SPY');
   const [timeframe, setTimeframe] = useState<Timeframe>('5m');
   const [gex, setGex] = useState<GexData>(() => getLocalFallbackGex('SPY'));
+  const [candles, setCandles] = useState<CandlesData>(() =>
+    getLocalFallbackCandles('SPY', '5m'),
+  );
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [enabledStructure, setEnabledStructure] = useState<
     Record<MarketStructureKey, boolean>
   >(DEFAULT_STRUCTURE_VISIBILITY);
   const [hoveredBar, setHoveredBar] = useState<OhlcBar | null>(null);
 
-  const loadGex = useCallback(
-    async (targetSymbol: SymbolTicker, signal?: AbortSignal) => {
+  const loadMarketData = useCallback(
+    async (
+      targetSymbol: SymbolTicker,
+      targetTimeframe: Timeframe,
+      signal?: AbortSignal,
+    ) => {
       setIsLoading(true);
       try {
-        const result = await fetchGexData(targetSymbol, signal);
+        const [gexResult, candlesResult] = await Promise.all([
+          fetchGexData(targetSymbol, signal),
+          fetchCandlesData(targetSymbol, targetTimeframe, undefined, signal),
+        ]);
+
         if (!signal?.aborted) {
-          setGex(result);
+          setGex(gexResult);
+          // If backend candles failed and fell back to local mock, align mock spot cleanly
+          if (candlesResult.source === 'mock') {
+            setCandles(
+              getLocalFallbackCandles(
+                targetSymbol,
+                targetTimeframe,
+                gexResult.spot,
+              ),
+            );
+          } else {
+            setCandles(candlesResult);
+          }
         }
       } catch {
-        // Ignore aborts; non-abort errors already fall back inside fetchGexData.
+        // Ignore aborts; non-abort errors already fall back inside api.ts.
       } finally {
         if (!signal?.aborted) {
           setIsLoading(false);
@@ -68,20 +96,13 @@ export function DashboardClient() {
 
   useEffect(() => {
     const controller = new AbortController();
-    // Immediately reflect local fallback on symbol switch so candles never lag.
-    setGex(getLocalFallbackGex(symbol));
     setHoveredBar(null);
-    void loadGex(symbol, controller.signal);
+    void loadMarketData(symbol, timeframe, controller.signal);
 
     return () => {
       controller.abort();
     };
-  }, [symbol, loadGex]);
-
-  const bars = useMemo(
-    () => getMockCandles(symbol, timeframe, gex.spot),
-    [symbol, timeframe, gex.spot],
-  );
+  }, [symbol, timeframe, loadMarketData]);
 
   const handleToggleLine = useCallback((key: MarketStructureKey) => {
     setEnabledStructure((prev) => ({
@@ -102,6 +123,8 @@ export function DashboardClient() {
     });
   }, []);
 
+  const bars = candles.bars;
+
   return (
     <main className="flex h-screen w-screen flex-col overflow-hidden bg-[#090c12]">
       <StatusHeader
@@ -111,7 +134,7 @@ export function DashboardClient() {
         isLoading={isLoading}
         onSymbolChange={setSymbol}
         onTimeframeChange={setTimeframe}
-        onRefresh={() => void loadGex(symbol)}
+        onRefresh={() => void loadMarketData(symbol, timeframe)}
       />
 
       <StructureToolbar
@@ -125,6 +148,7 @@ export function DashboardClient() {
       <section className="relative flex min-h-0 flex-1 flex-col">
         <GexChart
           bars={bars}
+          orb5StartTime={candles.orb5_start_time}
           gex={gex}
           enabledStructure={enabledStructure}
           onCrosshairBar={setHoveredBar}

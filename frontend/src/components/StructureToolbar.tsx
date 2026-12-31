@@ -89,18 +89,18 @@ export function StructureToolbar({
             O <strong className="text-slate-200">{hoveredBar.open.toFixed(2)}</strong>
           </span>
           <span>
-            H <strong className="text-emerald-400">{hoveredBar.high.toFixed(2)}</strong>
+            H <strong className="text-slate-100">{hoveredBar.high.toFixed(2)}</strong>
           </span>
           <span>
-            L <strong className="text-rose-400">{hoveredBar.low.toFixed(2)}</strong>
+            L <strong className="text-slate-400">{hoveredBar.low.toFixed(2)}</strong>
           </span>
           <span>
             C{' '}
             <strong
               className={
                 hoveredBar.close >= hoveredBar.open
-                  ? 'text-emerald-400'
-                  : 'text-rose-400'
+                  ? 'text-white'
+                  : 'text-slate-400'
               }
             >
               {hoveredBar.close.toFixed(2)}

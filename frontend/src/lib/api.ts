@@ -1,4 +1,5 @@
-import type { GexData, SymbolTicker } from '@/types/gex';
+import { getMockCandles } from '@/lib/mockCandles';
+import type { CandlesData, GexData, SymbolTicker, Timeframe } from '@/types/gex';
 
 const DEFAULT_API_URL = 'http://localhost:8000';
 
@@ -107,6 +108,66 @@ export async function fetchGexData(
       throw err;
     }
     return getLocalFallbackGex(symbol);
+  } finally {
+    clearTimeout(timeoutId);
+    externalSignal?.removeEventListener('abort', onExternalAbort);
+  }
+}
+
+export function getLocalFallbackCandles(
+  symbol: SymbolTicker,
+  timeframe: Timeframe,
+  targetSpot?: number,
+): CandlesData {
+  const bars = getMockCandles(symbol, timeframe, targetSpot);
+  return {
+    symbol,
+    timeframe,
+    bars,
+    orb5_start_time: bars.length > 0 ? bars[0].time : null,
+    source: 'mock',
+    updated_at: new Date().toISOString(),
+  };
+}
+
+export async function fetchCandlesData(
+  symbol: SymbolTicker,
+  timeframe: Timeframe,
+  fallbackSpot?: number,
+  externalSignal?: AbortSignal,
+): Promise<CandlesData> {
+  const url = `${getApiBaseUrl()}/api/candles?symbol=${encodeURIComponent(
+    symbol,
+  )}&timeframe=${encodeURIComponent(timeframe)}`;
+  const timeoutController = new AbortController();
+  const timeoutId = setTimeout(() => timeoutController.abort(), 12000);
+
+  const onExternalAbort = () => timeoutController.abort();
+  externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
+
+  try {
+    const response = await fetch(url, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      cache: 'no-store',
+      signal: timeoutController.signal,
+    });
+
+    if (!response.ok) {
+      throw new Error(`Candles endpoint responded with HTTP ${response.status}`);
+    }
+
+    const data = (await response.json()) as CandlesData;
+    if (!data || !Array.isArray(data.bars) || data.bars.length === 0) {
+      throw new Error('Malformed or empty candles payload from backend');
+    }
+
+    return data;
+  } catch (err) {
+    if (externalSignal?.aborted) {
+      throw err;
+    }
+    return getLocalFallbackCandles(symbol, timeframe, fallbackSpot);
   } finally {
     clearTimeout(timeoutId);
     externalSignal?.removeEventListener('abort', onExternalAbort);

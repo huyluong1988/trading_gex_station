@@ -1,15 +1,21 @@
 from __future__ import annotations
 
 import os
-from typing import Dict, Literal
+from typing import Dict, List, Literal, Optional
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
-from data_provider import SupportedSymbol, fetch_gex_data
+from data_provider import (
+    SupportedSymbol,
+    SupportedTimeframe,
+    fetch_candles_data,
+    fetch_gex_data,
+)
 
 SUPPORTED_SYMBOLS = {"SPY", "QQQ"}
+SUPPORTED_TIMEFRAMES = {"1m", "5m"}
 
 
 class GexLevels(BaseModel):
@@ -36,6 +42,27 @@ class GexResponse(BaseModel):
     regime: Literal["+GEX", "-GEX"]
     levels: GexLevels
     market_structure: MarketStructure
+    source: Literal["delayed_api", "mock"]
+    updated_at: str
+
+
+class CandleBar(BaseModel):
+    time: int = Field(..., description="Unix timestamp in seconds (UTCTimestamp)")
+    open: float
+    high: float
+    low: float
+    close: float
+    volume: int
+
+
+class CandlesResponse(BaseModel):
+    symbol: SupportedSymbol
+    timeframe: SupportedTimeframe
+    bars: List[CandleBar]
+    orb5_start_time: Optional[int] = Field(
+        default=None,
+        description="Unix timestamp (seconds) of the 09:30 ET opening bar for ORB5 shading",
+    )
     source: Literal["delayed_api", "mock"]
     updated_at: str
 
@@ -97,6 +124,56 @@ async def get_gex(
             orb5h=payload.market_structure.orb5h,
             orb5l=payload.market_structure.orb5l,
         ),
+        source=payload.source,
+        updated_at=payload.updated_at,
+    )
+
+
+@app.get("/api/candles", response_model=CandlesResponse)
+async def get_candles(
+    symbol: str = Query(default="SPY", description="Underlying ETF symbol (SPY or QQQ)"),
+    timeframe: str = Query(default="5m", description="Candle interval (1m or 5m)"),
+) -> CandlesResponse:
+    normalized_symbol = symbol.strip().upper()
+    if normalized_symbol not in SUPPORTED_SYMBOLS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported symbol '{symbol}'. Supported symbols: SPY, QQQ.",
+        )
+
+    normalized_tf = timeframe.strip().lower()
+    if normalized_tf not in SUPPORTED_TIMEFRAMES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported timeframe '{timeframe}'. Supported timeframes: 1m, 5m.",
+        )
+
+    typed_symbol: SupportedSymbol = "SPY" if normalized_symbol == "SPY" else "QQQ"
+    typed_tf: SupportedTimeframe = "1m" if normalized_tf == "1m" else "5m"
+
+    try:
+        payload = await fetch_candles_data(typed_symbol, typed_tf)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Unable to fetch real candles for {typed_symbol} ({typed_tf}): {exc}",
+        ) from exc
+
+    return CandlesResponse(
+        symbol=payload.symbol,
+        timeframe=payload.timeframe,
+        bars=[
+            CandleBar(
+                time=bar.time,
+                open=bar.open,
+                high=bar.high,
+                low=bar.low,
+                close=bar.close,
+                volume=bar.volume,
+            )
+            for bar in payload.bars
+        ],
+        orb5_start_time=payload.orb5_start_time,
         source=payload.source,
         updated_at=payload.updated_at,
     )

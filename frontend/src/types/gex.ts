@@ -47,3 +47,12 @@ export interface OhlcBar {
   close: number;
   volume: number;
 }
+
+export interface CandlesData {
+  symbol: SymbolTicker;
+  timeframe: Timeframe;
+  bars: OhlcBar[];
+  orb5_start_time: number | null;
+  source: DataSource;
+  updated_at: string;
+}

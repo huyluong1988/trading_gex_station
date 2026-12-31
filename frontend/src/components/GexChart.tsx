@@ -20,10 +20,12 @@ import type {
 import { useEffect, useRef } from 'react';
 
 import { STRUCTURE_LINES } from '@/components/StructureToolbar';
+import { OrbBandPrimitive } from '@/lib/orbBandPrimitive';
 import type { GexData, MarketStructureKey, OhlcBar } from '@/types/gex';
 
 interface GexChartProps {
   bars: OhlcBar[];
+  orb5StartTime: number | null;
   gex: GexData;
   enabledStructure: Record<MarketStructureKey, boolean>;
   onCrosshairBar?: (bar: OhlcBar | null) => void;
@@ -48,6 +50,7 @@ function formatEtTime(time: Time): string {
 
 export function GexChart({
   bars,
+  orb5StartTime,
   gex,
   enabledStructure,
   onCrosshairBar,
@@ -56,6 +59,7 @@ export function GexChart({
   const chartRef = useRef<IChartApi | null>(null);
   const candleSeriesRef = useRef<ISeriesApi<'Candlestick'> | null>(null);
   const volumeSeriesRef = useRef<ISeriesApi<'Histogram'> | null>(null);
+  const orbBandRef = useRef<OrbBandPrimitive | null>(null);
   const priceLinesRef = useRef<IPriceLine[]>([]);
   const barsByTimeRef = useRef<Map<number, OhlcBar>>(new Map());
   const onCrosshairRef = useRef(onCrosshairBar);
@@ -64,7 +68,7 @@ export function GexChart({
     onCrosshairRef.current = onCrosshairBar;
   }, [onCrosshairBar]);
 
-  // 1. Create chart & series once on mount, clean up on unmount.
+  // 1. Create chart, series, and ORB5 shaded band primitive once on mount.
   useEffect(() => {
     const container = containerRef.current;
     if (!container) return;
@@ -119,18 +123,27 @@ export function GexChart({
       },
     });
 
+    // White bullish candles, gray bearish candles
     const candleSeries = chart.addSeries(CandlestickSeries, {
-      upColor: '#10b981',
-      downColor: '#f43f5e',
+      upColor: '#f8fafc',
+      downColor: '#64748b',
       borderVisible: false,
-      wickUpColor: '#10b981',
-      wickDownColor: '#f43f5e',
+      wickUpColor: '#f8fafc',
+      wickDownColor: '#64748b',
       priceFormat: {
         type: 'price',
         precision: 2,
         minMove: 0.01,
       },
     });
+
+    const orbBand = new OrbBandPrimitive({
+      visible: false,
+      high: 0,
+      low: 0,
+      startTime: null,
+    });
+    candleSeries.attachPrimitive(orbBand);
 
     const volumeSeries = chart.addSeries(HistogramSeries, {
       priceFormat: { type: 'volume' },
@@ -159,9 +172,12 @@ export function GexChart({
     chartRef.current = chart;
     candleSeriesRef.current = candleSeries;
     volumeSeriesRef.current = volumeSeries;
+    orbBandRef.current = orbBand;
 
     return () => {
+      candleSeries.detachPrimitive(orbBand);
       priceLinesRef.current = [];
+      orbBandRef.current = null;
       candleSeriesRef.current = null;
       volumeSeriesRef.current = null;
       chartRef.current = null;
@@ -195,8 +211,8 @@ export function GexChart({
         value: bar.volume,
         color:
           bar.close >= bar.open
-            ? 'rgba(16, 185, 129, 0.22)'
-            : 'rgba(244, 63, 94, 0.22)',
+            ? 'rgba(248, 250, 252, 0.22)'
+            : 'rgba(100, 116, 139, 0.28)',
       });
     }
 
@@ -206,7 +222,7 @@ export function GexChart({
     chart.timeScale().fitContent();
   }, [bars]);
 
-  // 3. Re-sync GEX & toggleable market structure horizontal price lines.
+  // 3. Re-sync GEX, market structure horizontal price lines, and shaded ORB5 band.
   useEffect(() => {
     const candleSeries = candleSeriesRef.current;
     if (!candleSeries) return;
@@ -219,10 +235,9 @@ export function GexChart({
 
     const nextLines: IPriceLine[] = [];
     const { cw_0dte, cw_all, zero_gamma, pw_0dte } = gex.levels;
-
     const sameCallWall = Math.abs(cw_0dte - cw_all) < 0.01;
 
-    // Call Wall 0DTE (cyan/emerald solid)
+    // Call Wall 0DTE (cyan solid)
     nextLines.push(
       candleSeries.createPriceLine({
         price: cw_0dte,
@@ -260,7 +275,7 @@ export function GexChart({
       }),
     );
 
-    // Put Wall 0DTE (rose/red solid)
+    // Put Wall 0DTE (rose solid)
     nextLines.push(
       candleSeries.createPriceLine({
         price: pw_0dte,
@@ -272,16 +287,21 @@ export function GexChart({
       }),
     );
 
-    // Toggleable Market Structure lines
+    // Toggleable Market Structure lines (PDH / PDL / OPEN dashed; PMH / PML / ORB5 dotted)
     for (const meta of STRUCTURE_LINES) {
       if (!enabledStructure[meta.key]) continue;
       const price = gex.market_structure[meta.key];
+      const lineStyle =
+        meta.key === 'pdh' || meta.key === 'pdl' || meta.key === 'open'
+          ? LineStyle.Dashed
+          : LineStyle.Dotted;
+
       nextLines.push(
         candleSeries.createPriceLine({
           price,
           color: meta.color,
           lineWidth: 1,
-          lineStyle: meta.key === 'open' ? LineStyle.Dashed : LineStyle.Dotted,
+          lineStyle,
           axisLabelVisible: true,
           title: meta.label,
         }),
@@ -289,7 +309,19 @@ export function GexChart({
     }
 
     priceLinesRef.current = nextLines;
-  }, [gex, enabledStructure]);
+
+    // Update shaded ORB 5m band primitive (visible when both ORB5H and ORB5L are enabled)
+    orbBandRef.current?.applyOptions({
+      visible: enabledStructure.orb5h && enabledStructure.orb5l,
+      high: gex.market_structure.orb5h,
+      low: gex.market_structure.orb5l,
+      startTime: orb5StartTime,
+      fillColor: 'rgba(45, 212, 191, 0.11)',
+      borderColor: 'rgba(45, 212, 191, 0.45)',
+      labelColor: 'rgba(94, 234, 212, 0.85)',
+      label: `ORB 5m  ${gex.market_structure.orb5l.toFixed(2)} – ${gex.market_structure.orb5h.toFixed(2)}`,
+    });
+  }, [gex, enabledStructure, orb5StartTime]);
 
   return (
     <div className="relative h-full w-full flex-1 overflow-hidden">

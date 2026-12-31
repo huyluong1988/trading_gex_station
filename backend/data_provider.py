@@ -23,13 +23,35 @@ from gex_math import (
 logger = logging.getLogger(__name__)
 
 SupportedSymbol = Literal["SPY", "QQQ"]
+SupportedTimeframe = Literal["1m", "5m"]
 DataSource = Literal["delayed_api", "mock"]
 
 DEFAULT_TRADIER_BASE_URL = "https://sandbox.tradier.com/v1"
 NY_TZ = ZoneInfo("America/New_York")
 
-# Simple per-symbol in-memory TTL cache to protect upstream rate limits
+# Simple per-symbol in-memory TTL caches to protect upstream rate limits
 _CACHE: Dict[SupportedSymbol, Tuple[float, "GexProviderPayload"]] = {}
+_CANDLES_CACHE: Dict[Tuple[SupportedSymbol, SupportedTimeframe], Tuple[float, "CandlesProviderPayload"]] = {}
+
+
+@dataclass(frozen=True)
+class CandleBarData:
+    time: int
+    open: float
+    high: float
+    low: float
+    close: float
+    volume: int
+
+
+@dataclass(frozen=True)
+class CandlesProviderPayload:
+    symbol: SupportedSymbol
+    timeframe: SupportedTimeframe
+    bars: List[CandleBarData]
+    orb5_start_time: Optional[int]
+    source: DataSource
+    updated_at: str
 
 
 @dataclass(frozen=True)
@@ -604,3 +626,98 @@ async def fetch_gex_data(symbol: SupportedSymbol) -> GexProviderPayload:
             exc,
         )
         return get_mock_gex_payload(symbol)
+
+
+def _fetch_yfinance_candles_sync(
+    symbol: SupportedSymbol,
+    timeframe: SupportedTimeframe,
+) -> CandlesProviderPayload:
+    """
+    Fetch real intraday RTH candlesticks (1m or 5m) for the latest trading session
+    via yfinance. Returns strictly ascending unique UTCTimestamp bars in seconds.
+    """
+    import yfinance as yf
+
+    ticker = yf.Ticker(symbol)
+    hist = ticker.history(period="5d", interval=timeframe, prepost=False)
+    if hist is None or hist.empty:
+        raise ValueError(f"yfinance returned empty {timeframe} history for {symbol}")
+
+    df = hist.copy()
+    if df.index.tz is None:
+        df.index = df.index.tz_localize(timezone.utc).tz_convert(NY_TZ)
+    else:
+        df.index = df.index.tz_convert(NY_TZ)
+
+    dates = sorted(set(df.index.date))
+    if not dates:
+        raise ValueError(f"No trading dates found in {timeframe} history for {symbol}")
+
+    latest_date = dates[-1]
+    session_df = df[df.index.date == latest_date].between_time("09:30", "15:59")
+    if session_df.empty:
+        session_df = df[df.index.date == latest_date]
+
+    bars_by_time: Dict[int, CandleBarData] = {}
+    for ts, row in session_df.iterrows():
+        o = _safe_float(row.get("Open"))
+        h = _safe_float(row.get("High"))
+        l = _safe_float(row.get("Low"))
+        c = _safe_float(row.get("Close"))
+        if o is None or h is None or l is None or c is None:
+            continue
+        t_sec = int(ts.timestamp())
+        vol = _safe_int(row.get("Volume", 0))
+        bars_by_time[t_sec] = CandleBarData(
+            time=t_sec,
+            open=round(o, 2),
+            high=round(h, 2),
+            low=round(l, 2),
+            close=round(c, 2),
+            volume=vol,
+        )
+
+    if not bars_by_time:
+        raise ValueError(f"No valid OHLC bars parsed for {symbol} ({timeframe})")
+
+    sorted_bars = [bars_by_time[t] for t in sorted(bars_by_time.keys())]
+    orb5_start_time = sorted_bars[0].time if sorted_bars else None
+
+    return CandlesProviderPayload(
+        symbol=symbol,
+        timeframe=timeframe,
+        bars=sorted_bars,
+        orb5_start_time=orb5_start_time,
+        source="delayed_api",
+        updated_at=datetime.now(timezone.utc).isoformat(),
+    )
+
+
+async def fetch_candles_data(
+    symbol: SupportedSymbol,
+    timeframe: SupportedTimeframe,
+) -> CandlesProviderPayload:
+    """
+    Fetch real intraday OHLCV candles from yfinance with an in-memory TTL cache.
+    """
+    force_mock = os.getenv("USE_MOCK_DATA", "false").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+    if force_mock:
+        raise RuntimeError("USE_MOCK_DATA enabled; client should use mock candles")
+
+    cache_ttl = max(0.0, float(os.getenv("CANDLES_CACHE_TTL_SECONDS", "30")))
+    cache_key = (symbol, timeframe)
+    now = time.monotonic()
+    cached = _CANDLES_CACHE.get(cache_key)
+    if cache_ttl > 0 and cached is not None:
+        expires_at, payload = cached
+        if now < expires_at:
+            return payload
+
+    payload = await asyncio.to_thread(_fetch_yfinance_candles_sync, symbol, timeframe)
+    if cache_ttl > 0:
+        _CANDLES_CACHE[cache_key] = (now + cache_ttl, payload)
+    return payload
