@@ -7,8 +7,11 @@ interface StatusHeaderProps {
   timeframe: Timeframe;
   gex: GexData;
   isLoading: boolean;
+  livePolling: boolean;
+  lastTickAt: string | null;
   onSymbolChange: (symbol: SymbolTicker) => void;
   onTimeframeChange: (timeframe: Timeframe) => void;
+  onToggleLivePolling: () => void;
   onRefresh: () => void;
 }
 
@@ -36,8 +39,11 @@ export function StatusHeader({
   timeframe,
   gex,
   isLoading,
+  livePolling,
+  lastTickAt,
   onSymbolChange,
   onTimeframeChange,
+  onToggleLivePolling,
   onRefresh,
 }: StatusHeaderProps) {
   const isPositiveGex = gex.regime === '+GEX';
@@ -170,8 +176,32 @@ export function StatusHeader({
         </div>
       </div>
 
-      {/* Right: Data Source Badge & Refresh */}
+      {/* Right: Live Poll Toggle, Data Source Badge & Refresh */}
       <div className="flex items-center gap-2">
+        <button
+          type="button"
+          onClick={onToggleLivePolling}
+          title={
+            livePolling
+              ? lastTickAt
+                ? `Smart polling active (5s candles / 60s GEX) · Last tick ${new Date(lastTickAt).toLocaleTimeString()}`
+                : 'Smart polling active (5s candles / 60s GEX · auto-pauses when tab is hidden)'
+              : 'Smart polling paused — click to resume'
+          }
+          className={`inline-flex items-center gap-1.5 rounded border px-2 py-0.5 font-mono text-[11px] font-medium transition-colors ${
+            livePolling
+              ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20'
+              : 'border-slate-700/80 bg-slate-900 text-slate-400 hover:border-slate-600 hover:text-slate-200'
+          }`}
+        >
+          <span
+            className={`h-1.5 w-1.5 rounded-full ${
+              livePolling ? 'animate-pulse bg-emerald-400' : 'bg-slate-500'
+            }`}
+          />
+          {livePolling ? 'Live 5s' : 'Paused'}
+        </button>
+
         <span
           title={
             gex.localFallback

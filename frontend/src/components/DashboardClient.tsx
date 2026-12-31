@@ -1,17 +1,19 @@
 'use client';
 
 import dynamic from 'next/dynamic';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { StatusHeader } from '@/components/StatusHeader';
 import { StructureToolbar } from '@/components/StructureToolbar';
 import {
   fetchCandlesData,
   fetchGexData,
+  fetchLatestCandles,
   getLocalFallbackCandles,
   getLocalFallbackGex,
 } from '@/lib/api';
 import type {
+  CandleTickBatch,
   CandlesData,
   GexData,
   MarketStructureKey,
@@ -42,6 +44,9 @@ const DEFAULT_STRUCTURE_VISIBILITY: Record<MarketStructureKey, boolean> = {
   orb5l: true,
 };
 
+const CANDLE_POLL_MS = 5_000;
+const GEX_POLL_MS = 60_000;
+
 export function DashboardClient() {
   const [symbol, setSymbol] = useState<SymbolTicker>('SPY');
   const [timeframe, setTimeframe] = useState<Timeframe>('5m');
@@ -49,11 +54,19 @@ export function DashboardClient() {
   const [candles, setCandles] = useState<CandlesData>(() =>
     getLocalFallbackCandles('SPY', '5m'),
   );
+  const [latestUpdate, setLatestUpdate] = useState<CandleTickBatch | null>(null);
+  const [latestBar, setLatestBar] = useState<OhlcBar | null>(null);
+  const [lastTickAt, setLastTickAt] = useState<string | null>(null);
+  const [livePolling, setLivePolling] = useState<boolean>(true);
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [enabledStructure, setEnabledStructure] = useState<
     Record<MarketStructureKey, boolean>
   >(DEFAULT_STRUCTURE_VISIBILITY);
   const [hoveredBar, setHoveredBar] = useState<OhlcBar | null>(null);
+
+  const tickSeqRef = useRef<number>(0);
+  const candlePollInFlightRef = useRef<boolean>(false);
+  const gexPollInFlightRef = useRef<boolean>(false);
 
   const loadMarketData = useCallback(
     async (
@@ -70,18 +83,22 @@ export function DashboardClient() {
 
         if (!signal?.aborted) {
           setGex(gexResult);
-          // If backend candles failed and fell back to local mock, align mock spot cleanly
-          if (candlesResult.source === 'mock') {
-            setCandles(
-              getLocalFallbackCandles(
-                targetSymbol,
-                targetTimeframe,
-                gexResult.spot,
-              ),
-            );
-          } else {
-            setCandles(candlesResult);
-          }
+          setLatestUpdate(null);
+
+          const resolvedCandles =
+            candlesResult.source === 'mock'
+              ? getLocalFallbackCandles(
+                  targetSymbol,
+                  targetTimeframe,
+                  gexResult.spot,
+                )
+              : candlesResult;
+
+          setCandles(resolvedCandles);
+          setLatestBar(
+            resolvedCandles.bars[resolvedCandles.bars.length - 1] ?? null,
+          );
+          setLastTickAt(resolvedCandles.updated_at);
         }
       } catch {
         // Ignore aborts; non-abort errors already fall back inside api.ts.
@@ -94,6 +111,7 @@ export function DashboardClient() {
     [],
   );
 
+  // Full initial load / symbol or timeframe switch
   useEffect(() => {
     const controller = new AbortController();
     setHoveredBar(null);
@@ -103,6 +121,93 @@ export function DashboardClient() {
       controller.abort();
     };
   }, [symbol, timeframe, loadMarketData]);
+
+  // Smart polling: 5s incremental candle ticks (series.update) + 60s GEX refresh.
+  // Automatically pauses when the browser tab is hidden and catches up on return.
+  useEffect(() => {
+    if (!livePolling) return;
+
+    let cancelled = false;
+    const controller = new AbortController();
+
+    const pollLatestCandles = async () => {
+      if (
+        cancelled ||
+        candlePollInFlightRef.current ||
+        (typeof document !== 'undefined' && document.visibilityState === 'hidden')
+      ) {
+        return;
+      }
+
+      candlePollInFlightRef.current = true;
+      try {
+        const tick = await fetchLatestCandles(
+          symbol,
+          timeframe,
+          controller.signal,
+        );
+        if (cancelled || !tick || tick.bars.length === 0) return;
+
+        tickSeqRef.current += 1;
+        setLatestUpdate({ seq: tickSeqRef.current, bars: tick.bars });
+        const newest = tick.bars[tick.bars.length - 1];
+        setLatestBar(newest);
+        setLastTickAt(tick.updated_at);
+        setGex((prev) =>
+          prev.symbol === symbol && Math.abs(prev.spot - tick.spot) >= 0.005
+            ? { ...prev, spot: tick.spot }
+            : prev,
+        );
+      } finally {
+        candlePollInFlightRef.current = false;
+      }
+    };
+
+    const pollGex = async () => {
+      if (
+        cancelled ||
+        gexPollInFlightRef.current ||
+        (typeof document !== 'undefined' && document.visibilityState === 'hidden')
+      ) {
+        return;
+      }
+
+      gexPollInFlightRef.current = true;
+      try {
+        const freshGex = await fetchGexData(symbol, controller.signal);
+        if (!cancelled && !freshGex.localFallback) {
+          setGex(freshGex);
+        }
+      } catch {
+        // Ignore transient poll errors; keep last known levels.
+      } finally {
+        gexPollInFlightRef.current = false;
+      }
+    };
+
+    const candleTimer = setInterval(() => {
+      void pollLatestCandles();
+    }, CANDLE_POLL_MS);
+
+    const gexTimer = setInterval(() => {
+      void pollGex();
+    }, GEX_POLL_MS);
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        void pollLatestCandles();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+      clearInterval(candleTimer);
+      clearInterval(gexTimer);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, [symbol, timeframe, livePolling]);
 
   const handleToggleLine = useCallback((key: MarketStructureKey) => {
     setEnabledStructure((prev) => ({
@@ -132,15 +237,18 @@ export function DashboardClient() {
         timeframe={timeframe}
         gex={gex}
         isLoading={isLoading}
+        livePolling={livePolling}
+        lastTickAt={lastTickAt}
         onSymbolChange={setSymbol}
         onTimeframeChange={setTimeframe}
+        onToggleLivePolling={() => setLivePolling((prev) => !prev)}
         onRefresh={() => void loadMarketData(symbol, timeframe)}
       />
 
       <StructureToolbar
         structure={gex.market_structure}
         enabledLines={enabledStructure}
-        hoveredBar={hoveredBar ?? bars[bars.length - 1] ?? null}
+        hoveredBar={hoveredBar ?? latestBar ?? bars[bars.length - 1] ?? null}
         onToggleLine={handleToggleLine}
         onSetAll={handleSetAllStructure}
       />
@@ -148,6 +256,7 @@ export function DashboardClient() {
       <section className="relative flex min-h-0 flex-1 flex-col">
         <GexChart
           bars={bars}
+          latestUpdate={latestUpdate}
           orb5StartTime={candles.orb5_start_time}
           gex={gex}
           enabledStructure={enabledStructure}

@@ -12,6 +12,7 @@ from data_provider import (
     SupportedTimeframe,
     fetch_candles_data,
     fetch_gex_data,
+    fetch_latest_candles,
 )
 
 SUPPORTED_SYMBOLS = {"SPY", "QQQ"}
@@ -63,6 +64,15 @@ class CandlesResponse(BaseModel):
         default=None,
         description="Unix timestamp (seconds) of the 09:30 ET opening bar for ORB5 shading",
     )
+    source: Literal["delayed_api", "mock"]
+    updated_at: str
+
+
+class LatestCandlesResponse(BaseModel):
+    symbol: SupportedSymbol
+    timeframe: SupportedTimeframe
+    bars: List[CandleBar]
+    spot: float
     source: Literal["delayed_api", "mock"]
     updated_at: str
 
@@ -174,6 +184,56 @@ async def get_candles(
             for bar in payload.bars
         ],
         orb5_start_time=payload.orb5_start_time,
+        source=payload.source,
+        updated_at=payload.updated_at,
+    )
+
+
+@app.get("/api/candles/latest", response_model=LatestCandlesResponse)
+async def get_latest_candles(
+    symbol: str = Query(default="SPY", description="Underlying ETF symbol (SPY or QQQ)"),
+    timeframe: str = Query(default="5m", description="Candle interval (1m or 5m)"),
+) -> LatestCandlesResponse:
+    normalized_symbol = symbol.strip().upper()
+    if normalized_symbol not in SUPPORTED_SYMBOLS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported symbol '{symbol}'. Supported symbols: SPY, QQQ.",
+        )
+
+    normalized_tf = timeframe.strip().lower()
+    if normalized_tf not in SUPPORTED_TIMEFRAMES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported timeframe '{timeframe}'. Supported timeframes: 1m, 5m.",
+        )
+
+    typed_symbol: SupportedSymbol = "SPY" if normalized_symbol == "SPY" else "QQQ"
+    typed_tf: SupportedTimeframe = "1m" if normalized_tf == "1m" else "5m"
+
+    try:
+        payload = await fetch_latest_candles(typed_symbol, typed_tf)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Unable to fetch latest candles for {typed_symbol} ({typed_tf}): {exc}",
+        ) from exc
+
+    return LatestCandlesResponse(
+        symbol=payload.symbol,
+        timeframe=payload.timeframe,
+        bars=[
+            CandleBar(
+                time=bar.time,
+                open=bar.open,
+                high=bar.high,
+                low=bar.low,
+                close=bar.close,
+                volume=bar.volume,
+            )
+            for bar in payload.bars
+        ],
+        spot=payload.spot,
         source=payload.source,
         updated_at=payload.updated_at,
     )

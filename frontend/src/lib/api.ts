@@ -1,5 +1,11 @@
 import { getMockCandles } from '@/lib/mockCandles';
-import type { CandlesData, GexData, SymbolTicker, Timeframe } from '@/types/gex';
+import type {
+  CandlesData,
+  GexData,
+  LatestCandlesData,
+  SymbolTicker,
+  Timeframe,
+} from '@/types/gex';
 
 const DEFAULT_API_URL = 'http://localhost:8000';
 
@@ -168,6 +174,46 @@ export async function fetchCandlesData(
       throw err;
     }
     return getLocalFallbackCandles(symbol, timeframe, fallbackSpot);
+  } finally {
+    clearTimeout(timeoutId);
+    externalSignal?.removeEventListener('abort', onExternalAbort);
+  }
+}
+
+export async function fetchLatestCandles(
+  symbol: SymbolTicker,
+  timeframe: Timeframe,
+  externalSignal?: AbortSignal,
+): Promise<LatestCandlesData | null> {
+  const url = `${getApiBaseUrl()}/api/candles/latest?symbol=${encodeURIComponent(
+    symbol,
+  )}&timeframe=${encodeURIComponent(timeframe)}`;
+  const timeoutController = new AbortController();
+  const timeoutId = setTimeout(() => timeoutController.abort(), 6000);
+
+  const onExternalAbort = () => timeoutController.abort();
+  externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
+
+  try {
+    const response = await fetch(url, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      cache: 'no-store',
+      signal: timeoutController.signal,
+    });
+
+    if (!response.ok) {
+      return null;
+    }
+
+    const data = (await response.json()) as LatestCandlesData;
+    if (!data || !Array.isArray(data.bars) || data.bars.length === 0) {
+      return null;
+    }
+
+    return data;
+  } catch {
+    return null;
   } finally {
     clearTimeout(timeoutId);
     externalSignal?.removeEventListener('abort', onExternalAbort);

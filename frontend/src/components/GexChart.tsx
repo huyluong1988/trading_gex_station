@@ -21,10 +21,16 @@ import { useEffect, useRef } from 'react';
 
 import { STRUCTURE_LINES } from '@/components/StructureToolbar';
 import { OrbBandPrimitive } from '@/lib/orbBandPrimitive';
-import type { GexData, MarketStructureKey, OhlcBar } from '@/types/gex';
+import type {
+  CandleTickBatch,
+  GexData,
+  MarketStructureKey,
+  OhlcBar,
+} from '@/types/gex';
 
 interface GexChartProps {
   bars: OhlcBar[];
+  latestUpdate: CandleTickBatch | null;
   orb5StartTime: number | null;
   gex: GexData;
   enabledStructure: Record<MarketStructureKey, boolean>;
@@ -50,6 +56,7 @@ function formatEtTime(time: Time): string {
 
 export function GexChart({
   bars,
+  latestUpdate,
   orb5StartTime,
   gex,
   enabledStructure,
@@ -62,6 +69,7 @@ export function GexChart({
   const orbBandRef = useRef<OrbBandPrimitive | null>(null);
   const priceLinesRef = useRef<IPriceLine[]>([]);
   const barsByTimeRef = useRef<Map<number, OhlcBar>>(new Map());
+  const lastBarTimeRef = useRef<number | null>(null);
   const onCrosshairRef = useRef(onCrosshairBar);
 
   useEffect(() => {
@@ -217,10 +225,45 @@ export function GexChart({
     }
 
     barsByTimeRef.current = lookup;
+    lastBarTimeRef.current = bars.length > 0 ? bars[bars.length - 1].time : null;
     candleSeries.setData(candleData);
     volumeSeries.setData(volumeData);
     chart.timeScale().fitContent();
   }, [bars]);
+
+  // 2b. Incrementally update the active candle / append rolled-over bars without resetting viewport.
+  useEffect(() => {
+    if (!latestUpdate || latestUpdate.bars.length === 0) return;
+    const candleSeries = candleSeriesRef.current;
+    const volumeSeries = volumeSeriesRef.current;
+    if (!candleSeries || !volumeSeries) return;
+
+    const sorted = [...latestUpdate.bars].sort((a, b) => a.time - b.time);
+    for (const bar of sorted) {
+      if (lastBarTimeRef.current !== null && bar.time < lastBarTimeRef.current) {
+        continue;
+      }
+
+      const t = bar.time as UTCTimestamp;
+      candleSeries.update({
+        time: t,
+        open: bar.open,
+        high: bar.high,
+        low: bar.low,
+        close: bar.close,
+      });
+      volumeSeries.update({
+        time: t,
+        value: bar.volume,
+        color:
+          bar.close >= bar.open
+            ? 'rgba(248, 250, 252, 0.22)'
+            : 'rgba(100, 116, 139, 0.28)',
+      });
+      barsByTimeRef.current.set(bar.time, bar);
+      lastBarTimeRef.current = bar.time;
+    }
+  }, [latestUpdate]);
 
   // 3. Re-sync GEX, market structure horizontal price lines, and shaded ORB5 band.
   useEffect(() => {

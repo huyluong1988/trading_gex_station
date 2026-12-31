@@ -56,3 +56,17 @@ export interface CandlesData {
   source: DataSource;
   updated_at: string;
 }
+
+export interface LatestCandlesData {
+  symbol: SymbolTicker;
+  timeframe: Timeframe;
+  bars: OhlcBar[];
+  spot: number;
+  source: DataSource;
+  updated_at: string;
+}
+
+export interface CandleTickBatch {
+  seq: number;
+  bars: OhlcBar[];
+}

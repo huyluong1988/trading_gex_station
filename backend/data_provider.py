@@ -32,6 +32,7 @@ NY_TZ = ZoneInfo("America/New_York")
 # Simple per-symbol in-memory TTL caches to protect upstream rate limits
 _CACHE: Dict[SupportedSymbol, Tuple[float, "GexProviderPayload"]] = {}
 _CANDLES_CACHE: Dict[Tuple[SupportedSymbol, SupportedTimeframe], Tuple[float, "CandlesProviderPayload"]] = {}
+_LATEST_CANDLE_CACHE: Dict[Tuple[SupportedSymbol, SupportedTimeframe], Tuple[float, "LatestCandlesProviderPayload"]] = {}
 
 
 @dataclass(frozen=True)
@@ -50,6 +51,16 @@ class CandlesProviderPayload:
     timeframe: SupportedTimeframe
     bars: List[CandleBarData]
     orb5_start_time: Optional[int]
+    source: DataSource
+    updated_at: str
+
+
+@dataclass(frozen=True)
+class LatestCandlesProviderPayload:
+    symbol: SupportedSymbol
+    timeframe: SupportedTimeframe
+    bars: List[CandleBarData]
+    spot: float
     source: DataSource
     updated_at: str
 
@@ -720,4 +731,104 @@ async def fetch_candles_data(
     payload = await asyncio.to_thread(_fetch_yfinance_candles_sync, symbol, timeframe)
     if cache_ttl > 0:
         _CANDLES_CACHE[cache_key] = (now + cache_ttl, payload)
+    return payload
+
+
+def _fetch_yfinance_latest_sync(
+    symbol: SupportedSymbol,
+    timeframe: SupportedTimeframe,
+) -> LatestCandlesProviderPayload:
+    """
+    Lightweight fetch returning the latest 2 intraday RTH bars so the frontend
+    can incrementally update the active candle (and cleanly close the prior bar
+    across timeframe rollovers) via lightweight-charts series.update().
+    """
+    import yfinance as yf
+
+    ticker = yf.Ticker(symbol)
+    hist = ticker.history(period="1d", interval=timeframe, prepost=False)
+    if hist is None or hist.empty:
+        # Fallback to 5d window before RTH open / weekends so latest session still resolves.
+        hist = ticker.history(period="5d", interval=timeframe, prepost=False)
+    if hist is None or hist.empty:
+        raise ValueError(f"yfinance returned empty latest {timeframe} bars for {symbol}")
+
+    df = hist.copy()
+    if df.index.tz is None:
+        df.index = df.index.tz_localize(timezone.utc).tz_convert(NY_TZ)
+    else:
+        df.index = df.index.tz_convert(NY_TZ)
+
+    dates = sorted(set(df.index.date))
+    if not dates:
+        raise ValueError(f"No trading dates in latest {timeframe} bars for {symbol}")
+
+    latest_date = dates[-1]
+    session_df = df[df.index.date == latest_date].between_time("09:30", "15:59")
+    if session_df.empty:
+        session_df = df[df.index.date == latest_date]
+
+    bars_by_time: Dict[int, CandleBarData] = {}
+    for ts, row in session_df.tail(3).iterrows():
+        o = _safe_float(row.get("Open"))
+        h = _safe_float(row.get("High"))
+        l = _safe_float(row.get("Low"))
+        c = _safe_float(row.get("Close"))
+        if o is None or h is None or l is None or c is None:
+            continue
+        t_sec = int(ts.timestamp())
+        vol = _safe_int(row.get("Volume", 0))
+        bars_by_time[t_sec] = CandleBarData(
+            time=t_sec,
+            open=round(o, 2),
+            high=round(h, 2),
+            low=round(l, 2),
+            close=round(c, 2),
+            volume=vol,
+        )
+
+    if not bars_by_time:
+        raise ValueError(f"No valid latest OHLC bars parsed for {symbol} ({timeframe})")
+
+    sorted_bars = [bars_by_time[t] for t in sorted(bars_by_time.keys())][-2:]
+    spot = sorted_bars[-1].close
+
+    return LatestCandlesProviderPayload(
+        symbol=symbol,
+        timeframe=timeframe,
+        bars=sorted_bars,
+        spot=spot,
+        source="delayed_api",
+        updated_at=datetime.now(timezone.utc).isoformat(),
+    )
+
+
+async def fetch_latest_candles(
+    symbol: SupportedSymbol,
+    timeframe: SupportedTimeframe,
+) -> LatestCandlesProviderPayload:
+    """
+    Fetch the latest 1–2 intraday bars with a short 5s in-memory TTL cache
+    for lightweight frontend smart polling.
+    """
+    force_mock = os.getenv("USE_MOCK_DATA", "false").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+    if force_mock:
+        raise RuntimeError("USE_MOCK_DATA enabled")
+
+    cache_ttl = max(0.0, float(os.getenv("LATEST_CANDLE_CACHE_TTL_SECONDS", "5")))
+    cache_key = (symbol, timeframe)
+    now = time.monotonic()
+    cached = _LATEST_CANDLE_CACHE.get(cache_key)
+    if cache_ttl > 0 and cached is not None:
+        expires_at, payload = cached
+        if now < expires_at:
+            return payload
+
+    payload = await asyncio.to_thread(_fetch_yfinance_latest_sync, symbol, timeframe)
+    if cache_ttl > 0:
+        _LATEST_CANDLE_CACHE[cache_key] = (now + cache_ttl, payload)
     return payload
