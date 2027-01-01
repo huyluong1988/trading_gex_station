@@ -41,6 +41,36 @@ def calculate_bs_gamma(
     return pdf_d1 / denom
 
 
+def calculate_bs_delta(
+    spot: float,
+    strike: float,
+    time_to_expiry_years: float,
+    implied_vol: float,
+    option_type: OptionType,
+    risk_free_rate: float = 0.045,
+) -> float:
+    """
+    Calculate Black-Scholes option Delta:
+        Call Delta = N(d1)
+        Put Delta  = N(d1) - 1
+    """
+    if spot <= 0 or strike <= 0 or time_to_expiry_years <= 0:
+        return 0.5 if option_type == "call" else -0.5
+    if implied_vol < 0.02 or implied_vol > 4.0:
+        if option_type == "call":
+            return 0.99 if spot > strike else 0.01
+        return -0.99 if spot < strike else -0.01
+
+    sqrt_t = math.sqrt(time_to_expiry_years)
+    d1 = (
+        math.log(spot / strike)
+        + (risk_free_rate + 0.5 * implied_vol * implied_vol) * time_to_expiry_years
+    ) / (implied_vol * sqrt_t)
+
+    nd1 = 0.5 * (1.0 + math.erf(d1 / math.sqrt(2.0)))
+    return nd1 if option_type == "call" else (nd1 - 1.0)
+
+
 @dataclass(frozen=True)
 class OptionContract:
     """Single option contract used for dealer gamma exposure (GEX) calculation."""

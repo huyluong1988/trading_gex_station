@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 from data_provider import (
     SupportedSymbol,
     SupportedTimeframe,
+    fetch_0dte_options_chain,
     fetch_candles_data,
     fetch_gex_data,
     fetch_latest_candles,
@@ -102,6 +103,30 @@ class NewsItem(BaseModel):
 class NewsResponse(BaseModel):
     items: List[NewsItem]
     sources_online: List[str]
+    updated_at: str
+
+
+class OptionQuote(BaseModel):
+    contract_symbol: str
+    strike: float
+    option_type: Literal["call", "put"]
+    bid: float
+    ask: float
+    last: float
+    mid: float
+    iv: float
+    delta: float
+    gamma: float
+    open_interest: int
+    volume: int
+
+
+class ZeroDteChainResponse(BaseModel):
+    symbol: SupportedSymbol
+    expiration: str
+    spot: float
+    contracts: List[OptionQuote]
+    source: Literal["delayed_api", "mock"]
     updated_at: str
 
 
@@ -311,5 +336,45 @@ async def get_news(
             for item in payload.items
         ],
         sources_online=payload.sources_online,
+        updated_at=payload.updated_at,
+    )
+
+
+@app.get("/api/options/0dte", response_model=ZeroDteChainResponse)
+async def get_zero_dte_options(
+    symbol: str = Query(default="SPY", description="Underlying ETF symbol (SPY or QQQ)"),
+) -> ZeroDteChainResponse:
+    normalized = symbol.strip().upper()
+    if normalized not in SUPPORTED_SYMBOLS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported symbol '{symbol}'. Supported symbols: SPY, QQQ.",
+        )
+
+    typed_symbol: SupportedSymbol = "SPY" if normalized == "SPY" else "QQQ"
+    payload = await fetch_0dte_options_chain(typed_symbol)
+
+    return ZeroDteChainResponse(
+        symbol=payload.symbol,
+        expiration=payload.expiration,
+        spot=payload.spot,
+        contracts=[
+            OptionQuote(
+                contract_symbol=c.contract_symbol,
+                strike=c.strike,
+                option_type=c.option_type,
+                bid=c.bid,
+                ask=c.ask,
+                last=c.last,
+                mid=c.mid,
+                iv=c.iv,
+                delta=c.delta,
+                gamma=c.gamma,
+                open_interest=c.open_interest,
+                volume=c.volume,
+            )
+            for c in payload.contracts
+        ],
+        source=payload.source,
         updated_at=payload.updated_at,
     )

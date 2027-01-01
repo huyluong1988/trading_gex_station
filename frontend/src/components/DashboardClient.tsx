@@ -1,9 +1,10 @@
 'use client';
 
 import dynamic from 'next/dynamic';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { NewsDock } from '@/components/NewsDock';
+import { PaperTradeSidebar } from '@/components/PaperTradeSidebar';
 import { StatusHeader } from '@/components/StatusHeader';
 import { StructureToolbar } from '@/components/StructureToolbar';
 import {
@@ -11,9 +12,18 @@ import {
   fetchGexData,
   fetchLatestCandles,
   fetchLiveNews,
+  fetchZeroDteChain,
   getLocalFallbackCandles,
   getLocalFallbackGex,
 } from '@/lib/api';
+import {
+  closePaperOptionPosition,
+  createInitialPaperAccount,
+  loadPaperAccount,
+  markAndEvaluatePositions,
+  openPaperOptionOrder,
+  savePaperAccount,
+} from '@/lib/paperTrading';
 import type {
   CandleTickBatch,
   CandlesData,
@@ -25,6 +35,11 @@ import type {
   SymbolTicker,
   Timeframe,
 } from '@/types/gex';
+import type {
+  OptionQuote,
+  PaperAccountState,
+  ZeroDteChainData,
+} from '@/types/paper';
 
 const GexChart = dynamic(
   () => import('@/components/GexChart').then((mod) => mod.GexChart),
@@ -49,6 +64,7 @@ const DEFAULT_STRUCTURE_VISIBILITY: Record<MarketStructureKey, boolean> = {
 };
 
 const CANDLE_POLL_MS = 5_000;
+const OPTIONS_POLL_MS = 15_000;
 const NEWS_POLL_MS = 45_000;
 const GEX_POLL_MS = 60_000;
 
@@ -91,6 +107,12 @@ export function DashboardClient() {
   );
   const [news, setNews] = useState<NewsFeedData | null>(null);
   const [isNewsLoading, setIsNewsLoading] = useState<boolean>(true);
+  const [zeroDteChain, setZeroDteChain] = useState<ZeroDteChainData | null>(null);
+  const [isChainLoading, setIsChainLoading] = useState<boolean>(true);
+  const [paperAccount, setPaperAccount] = useState<PaperAccountState>(() =>
+    createInitialPaperAccount(),
+  );
+  const [paperHydrated, setPaperHydrated] = useState<boolean>(false);
   const [latestUpdate, setLatestUpdate] = useState<CandleTickBatch | null>(null);
   const [latestBar, setLatestBar] = useState<OhlcBar | null>(null);
   const [lastTickAt, setLastTickAt] = useState<string | null>(null);
@@ -105,11 +127,19 @@ export function DashboardClient() {
 
   const tickSeqRef = useRef<number>(0);
   const candlePollInFlightRef = useRef<boolean>(false);
+  const optionsPollInFlightRef = useRef<boolean>(false);
   const gexPollInFlightRef = useRef<boolean>(false);
   const newsPollInFlightRef = useRef<boolean>(false);
+  const latestBarRef = useRef<OhlcBar | null>(null);
 
-  // Hydrate saved news watchlist from localStorage on client mount
   useEffect(() => {
+    latestBarRef.current = latestBar;
+  }, [latestBar]);
+
+  // Hydrate saved news watchlist & paper account from localStorage on client mount
+  useEffect(() => {
+    setPaperAccount(loadPaperAccount());
+    setPaperHydrated(true);
     try {
       const saved = window.localStorage.getItem(WATCHLIST_STORAGE_KEY);
       if (saved) {
@@ -128,6 +158,42 @@ export function DashboardClient() {
       // Ignore storage errors
     }
   }, []);
+
+  // Persist paper trading account whenever it changes
+  useEffect(() => {
+    if (!paperHydrated) return;
+    savePaperAccount(paperAccount);
+  }, [paperAccount, paperHydrated]);
+
+  const loadZeroDteChain = useCallback(
+    async (targetSymbol: SymbolTicker, signal?: AbortSignal) => {
+      if (optionsPollInFlightRef.current) return;
+      optionsPollInFlightRef.current = true;
+      try {
+        const result = await fetchZeroDteChain(targetSymbol, signal);
+        if (!signal?.aborted && result) {
+          setZeroDteChain(result);
+          const barTime =
+            latestBarRef.current?.time ?? Math.floor(Date.now() / 1000);
+          setPaperAccount((prev) =>
+            markAndEvaluatePositions(prev, {
+              symbol: targetSymbol,
+              spot: result.spot,
+              candleTime: barTime,
+              chainExpiration: result.expiration,
+              quotes: result.contracts,
+            }),
+          );
+        }
+      } finally {
+        optionsPollInFlightRef.current = false;
+        if (!signal?.aborted) {
+          setIsChainLoading(false);
+        }
+      }
+    },
+    [],
+  );
 
   const loadNews = useCallback(
     async (tickers: string[], signal?: AbortSignal) => {
@@ -234,6 +300,18 @@ export function DashboardClient() {
     };
   }, [symbol, timeframe, loadMarketData]);
 
+  // Fetch 0DTE option chain whenever symbol changes
+  useEffect(() => {
+    const controller = new AbortController();
+    setIsChainLoading(true);
+    setZeroDteChain(null);
+    void loadZeroDteChain(symbol, controller.signal);
+
+    return () => {
+      controller.abort();
+    };
+  }, [symbol, loadZeroDteChain]);
+
   // Fetch live news on mount and whenever watchlist tickers change
   useEffect(() => {
     const controller = new AbortController();
@@ -279,6 +357,14 @@ export function DashboardClient() {
             ? { ...prev, spot: tick.spot }
             : prev,
         );
+        // Mark open paper positions & check underlying TP/SL triggers on every 5s tick
+        setPaperAccount((prev) =>
+          markAndEvaluatePositions(prev, {
+            symbol,
+            spot: tick.spot,
+            candleTime: newest.time,
+          }),
+        );
       } finally {
         candlePollInFlightRef.current = false;
       }
@@ -310,6 +396,15 @@ export function DashboardClient() {
       void pollLatestCandles();
     }, CANDLE_POLL_MS);
 
+    const optionsTimer = setInterval(() => {
+      if (
+        !cancelled &&
+        (typeof document === 'undefined' || document.visibilityState !== 'hidden')
+      ) {
+        void loadZeroDteChain(symbol, controller.signal);
+      }
+    }, OPTIONS_POLL_MS);
+
     const newsTimer = setInterval(() => {
       if (
         !cancelled &&
@@ -326,6 +421,7 @@ export function DashboardClient() {
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'visible') {
         void pollLatestCandles();
+        void loadZeroDteChain(symbol, controller.signal);
         void loadNews(newsWatchlist, controller.signal);
       }
     };
@@ -335,11 +431,12 @@ export function DashboardClient() {
       cancelled = true;
       controller.abort();
       clearInterval(candleTimer);
+      clearInterval(optionsTimer);
       clearInterval(newsTimer);
       clearInterval(gexTimer);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
-  }, [symbol, timeframe, livePolling, newsWatchlist, loadNews]);
+  }, [symbol, timeframe, livePolling, newsWatchlist, loadNews, loadZeroDteChain]);
 
   const handleToggleLine = useCallback((key: MarketStructureKey) => {
     setEnabledStructure((prev) => ({
@@ -360,7 +457,97 @@ export function DashboardClient() {
     });
   }, []);
 
+  const handleBuyOption = useCallback(
+    (params: {
+      quote: OptionQuote;
+      contracts: number;
+      stopSpot: number | null;
+      targetSpot: number | null;
+    }): string | null => {
+      const barTime =
+        latestBarRef.current?.time ??
+        candles.bars[candles.bars.length - 1]?.time ??
+        Math.floor(Date.now() / 1000);
+      const expiration =
+        zeroDteChain?.expiration ?? new Date().toISOString().slice(0, 10);
+
+      const result = openPaperOptionOrder(paperAccount, {
+        symbol,
+        expiration,
+        quote: params.quote,
+        contracts: params.contracts,
+        spot: gex.spot,
+        candleTime: barTime,
+        regime: gex.regime,
+        stopSpot: params.stopSpot,
+        targetSpot: params.targetSpot,
+      });
+      if (result.error) {
+        return result.error;
+      }
+      setPaperAccount(result.nextState);
+      return null;
+    },
+    [paperAccount, symbol, gex.spot, gex.regime, zeroDteChain, candles.bars],
+  );
+
+  const handleClosePosition = useCallback(
+    (positionId: string) => {
+      const barTime =
+        latestBarRef.current?.time ??
+        candles.bars[candles.bars.length - 1]?.time ??
+        Math.floor(Date.now() / 1000);
+      setPaperAccount((prev) => {
+        const target = prev.positions.find((p) => p.id === positionId);
+        const exitSpot =
+          target && target.symbol === symbol
+            ? gex.spot
+            : (target?.lastMarkedSpot ?? gex.spot);
+        return closePaperOptionPosition(prev, positionId, {
+          exitSpot,
+          exitTime: barTime,
+          reason: 'MANUAL',
+        });
+      });
+    },
+    [symbol, gex.spot, candles.bars],
+  );
+
+  const handleFlattenSymbol = useCallback(() => {
+    const barTime =
+      latestBarRef.current?.time ??
+      candles.bars[candles.bars.length - 1]?.time ??
+      Math.floor(Date.now() / 1000);
+    setPaperAccount((prev) => {
+      let next = prev;
+      for (const pos of prev.positions) {
+        if (pos.symbol === symbol) {
+          next = closePaperOptionPosition(next, pos.id, {
+            exitSpot: gex.spot,
+            exitTime: barTime,
+            reason: 'MANUAL',
+          });
+        }
+      }
+      return next;
+    });
+  }, [symbol, gex.spot, candles.bars]);
+
+  const handleResetPaperAccount = useCallback(() => {
+    setPaperAccount(createInitialPaperAccount());
+  }, []);
+
   const bars = candles.bars;
+
+  const activeOpenPositions = useMemo(
+    () => paperAccount.positions.filter((p) => p.symbol === symbol),
+    [paperAccount.positions, symbol],
+  );
+
+  const activeClosedTrades = useMemo(
+    () => paperAccount.closedTrades.filter((t) => t.symbol === symbol),
+    [paperAccount.closedTrades, symbol],
+  );
 
   return (
     <main className="flex h-screen w-screen flex-col overflow-hidden bg-[#090c12]">
@@ -376,6 +563,7 @@ export function DashboardClient() {
         onToggleLivePolling={() => setLivePolling((prev) => !prev)}
         onRefresh={() => {
           void loadMarketData(symbol, timeframe);
+          void loadZeroDteChain(symbol);
           void loadNews(newsWatchlist);
         }}
       />
@@ -392,18 +580,34 @@ export function DashboardClient() {
         onGexProfileModeChange={setGexProfileMode}
       />
 
-      <section className="relative flex min-h-0 flex-1 flex-col">
-        <GexChart
-          bars={bars}
-          latestUpdate={latestUpdate}
-          orb5StartTime={candles.orb5_start_time}
+      <div className="flex min-h-0 flex-1 overflow-hidden">
+        <section className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+          <GexChart
+            bars={bars}
+            latestUpdate={latestUpdate}
+            orb5StartTime={candles.orb5_start_time}
+            gex={gex}
+            showGexProfile={showGexProfile}
+            gexProfileMode={gexProfileMode}
+            enabledStructure={enabledStructure}
+            openPositions={activeOpenPositions}
+            closedTrades={activeClosedTrades}
+            onCrosshairBar={setHoveredBar}
+          />
+        </section>
+
+        <PaperTradeSidebar
+          symbol={symbol}
           gex={gex}
-          showGexProfile={showGexProfile}
-          gexProfileMode={gexProfileMode}
-          enabledStructure={enabledStructure}
-          onCrosshairBar={setHoveredBar}
+          chain={zeroDteChain}
+          isChainLoading={isChainLoading}
+          account={paperAccount}
+          onBuyOption={handleBuyOption}
+          onClosePosition={handleClosePosition}
+          onFlattenSymbol={handleFlattenSymbol}
+          onResetAccount={handleResetPaperAccount}
         />
-      </section>
+      </div>
 
       <NewsDock
         news={news}

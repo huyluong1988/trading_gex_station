@@ -7,6 +7,7 @@ import {
   HistogramSeries,
   LineStyle,
   createChart,
+  createSeriesMarkers,
 } from 'lightweight-charts';
 import type {
   CandlestickData,
@@ -14,6 +15,8 @@ import type {
   IChartApi,
   IPriceLine,
   ISeriesApi,
+  ISeriesMarkersPluginApi,
+  SeriesMarker,
   Time,
   UTCTimestamp,
 } from 'lightweight-charts';
@@ -30,6 +33,7 @@ import type {
   OhlcBar,
   StrikeGexPoint,
 } from '@/types/gex';
+import type { ClosedPaperTrade, PaperOptionPosition } from '@/types/paper';
 
 interface GexChartProps {
   bars: OhlcBar[];
@@ -39,7 +43,29 @@ interface GexChartProps {
   showGexProfile: boolean;
   gexProfileMode: GexProfileMode;
   enabledStructure: Record<MarketStructureKey, boolean>;
+  openPositions: PaperOptionPosition[];
+  closedTrades: ClosedPaperTrade[];
   onCrosshairBar?: (bar: OhlcBar | null) => void;
+}
+
+function snapToExistingBarTime(
+  targetTime: number,
+  sortedTimes: number[],
+): number | null {
+  if (sortedTimes.length === 0) return null;
+  if (targetTime <= sortedTimes[0]) return sortedTimes[0];
+  if (targetTime >= sortedTimes[sortedTimes.length - 1]) {
+    return sortedTimes[sortedTimes.length - 1];
+  }
+  let best = sortedTimes[0];
+  for (const t of sortedTimes) {
+    if (t <= targetTime) {
+      best = t;
+    } else {
+      break;
+    }
+  }
+  return best;
 }
 
 function formatCompactDollars(value: number): string {
@@ -93,6 +119,8 @@ export function GexChart({
   showGexProfile,
   gexProfileMode,
   enabledStructure,
+  openPositions,
+  closedTrades,
   onCrosshairBar,
 }: GexChartProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -101,7 +129,9 @@ export function GexChart({
   const volumeSeriesRef = useRef<ISeriesApi<'Histogram'> | null>(null);
   const orbBandRef = useRef<OrbBandPrimitive | null>(null);
   const gexProfileRef = useRef<GexProfilePrimitive | null>(null);
+  const seriesMarkersRef = useRef<ISeriesMarkersPluginApi<Time> | null>(null);
   const priceLinesRef = useRef<IPriceLine[]>([]);
+  const positionLinesRef = useRef<IPriceLine[]>([]);
   const barsByTimeRef = useRef<Map<number, OhlcBar>>(new Map());
   const activeProfileRef = useRef<StrikeGexPoint[]>([]);
   const showProfileRef = useRef<boolean>(showGexProfile);
@@ -206,6 +236,8 @@ export function GexChart({
     });
     candleSeries.attachPrimitive(gexProfile);
 
+    const seriesMarkers = createSeriesMarkers<Time>(candleSeries, []);
+
     const volumeSeries = chart.addSeries(HistogramSeries, {
       priceFormat: { type: 'volume' },
       priceScaleId: '',
@@ -270,11 +302,15 @@ export function GexChart({
     volumeSeriesRef.current = volumeSeries;
     orbBandRef.current = orbBand;
     gexProfileRef.current = gexProfile;
+    seriesMarkersRef.current = seriesMarkers;
 
     return () => {
+      seriesMarkers.setMarkers([]);
       candleSeries.detachPrimitive(gexProfile);
       candleSeries.detachPrimitive(orbBand);
       priceLinesRef.current = [];
+      positionLinesRef.current = [];
+      seriesMarkersRef.current = null;
       gexProfileRef.current = null;
       orbBandRef.current = null;
       candleSeriesRef.current = null;
@@ -467,6 +503,126 @@ export function GexChart({
     });
     setHoveredStrikePoint(null);
   }, [gex, enabledStructure, orb5StartTime, showGexProfile, gexProfileMode]);
+
+  // 4. Sync on-chart paper position ENTRY / TP / SL horizontal lines and execution markers.
+  useEffect(() => {
+    const candleSeries = candleSeriesRef.current;
+    const markersApi = seriesMarkersRef.current;
+    if (!candleSeries || !markersApi) return;
+
+    for (const line of positionLinesRef.current) {
+      candleSeries.removePriceLine(line);
+    }
+    positionLinesRef.current = [];
+
+    const nextPosLines: IPriceLine[] = [];
+    for (const pos of openPositions) {
+      const cp = pos.optionType === 'call' ? 'C' : 'P';
+      const label = `${pos.strike.toFixed(0)}${cp} ×${pos.contracts}`;
+      const isCall = pos.optionType === 'call';
+
+      nextPosLines.push(
+        candleSeries.createPriceLine({
+          price: pos.entrySpot,
+          color: isCall ? '#38bdf8' : '#fb7185',
+          lineWidth: 2,
+          lineStyle: LineStyle.LargeDashed,
+          axisLabelVisible: true,
+          title: `ENTRY ${label}`,
+        }),
+      );
+
+      if (pos.targetSpot !== null) {
+        nextPosLines.push(
+          candleSeries.createPriceLine({
+            price: pos.targetSpot,
+            color: '#10b981',
+            lineWidth: 1,
+            lineStyle: LineStyle.Dotted,
+            axisLabelVisible: true,
+            title: `TP ${label}`,
+          }),
+        );
+      }
+
+      if (pos.stopSpot !== null) {
+        nextPosLines.push(
+          candleSeries.createPriceLine({
+            price: pos.stopSpot,
+            color: '#f43f5e',
+            lineWidth: 1,
+            lineStyle: LineStyle.Dotted,
+            axisLabelVisible: true,
+            title: `SL ${label}`,
+          }),
+        );
+      }
+    }
+    positionLinesRef.current = nextPosLines;
+
+    const sortedBarTimes = Array.from(barsByTimeRef.current.keys()).sort(
+      (a, b) => a - b,
+    );
+    if (sortedBarTimes.length === 0) {
+      markersApi.setMarkers([]);
+      return;
+    }
+
+    const rawMarkers: Array<{ timeNum: number; marker: SeriesMarker<Time> }> = [];
+
+    for (const pos of openPositions) {
+      const snapped = snapToExistingBarTime(pos.entryTime, sortedBarTimes);
+      if (snapped === null) continue;
+      const isCall = pos.optionType === 'call';
+      rawMarkers.push({
+        timeNum: snapped,
+        marker: {
+          time: snapped as UTCTimestamp,
+          position: isCall ? 'belowBar' : 'aboveBar',
+          shape: isCall ? 'arrowUp' : 'arrowDown',
+          color: isCall ? '#22d3ee' : '#fb7185',
+          text: `BUY ${pos.strike.toFixed(0)}${isCall ? 'C' : 'P'}`,
+        },
+      });
+    }
+
+    // Show recent closed trades on the active session chart too
+    for (const trade of closedTrades.slice(0, 15)) {
+      const snappedEntry = snapToExistingBarTime(trade.entryTime, sortedBarTimes);
+      if (snappedEntry !== null) {
+        const isCall = trade.optionType === 'call';
+        rawMarkers.push({
+          timeNum: snappedEntry,
+          marker: {
+            time: snappedEntry as UTCTimestamp,
+            position: isCall ? 'belowBar' : 'aboveBar',
+            shape: isCall ? 'arrowUp' : 'arrowDown',
+            color: isCall ? 'rgba(34, 211, 238, 0.7)' : 'rgba(251, 113, 133, 0.7)',
+            text: `${trade.strike.toFixed(0)}${isCall ? 'C' : 'P'}`,
+          },
+        });
+      }
+
+      const snappedExit = snapToExistingBarTime(trade.exitTime, sortedBarTimes);
+      if (snappedExit !== null) {
+        const isWin = trade.pnlDollars >= 0;
+        const sign = trade.pnlDollars >= 0 ? '+' : '-';
+        rawMarkers.push({
+          timeNum: snappedExit,
+          marker: {
+            time: snappedExit as UTCTimestamp,
+            position: 'aboveBar',
+            shape: 'circle',
+            color: isWin ? '#10b981' : '#f43f5e',
+            text: `${trade.exitReason} ${sign}$${Math.abs(trade.pnlDollars).toFixed(0)}`,
+          },
+        });
+      }
+    }
+
+    rawMarkers.sort((a, b) => a.timeNum - b.timeNum);
+    markersApi.setMarkers(rawMarkers.map((entry) => entry.marker));
+  }, [openPositions, closedTrades, bars, latestUpdate]);
 
   return (
     <div className="relative h-full w-full flex-1 overflow-hidden">

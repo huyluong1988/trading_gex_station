@@ -16,6 +16,7 @@ import httpx
 from gex_math import (
     GexCalculationResult,
     OptionContract,
+    calculate_bs_delta,
     calculate_bs_gamma,
     compute_gex_snapshot,
 )
@@ -33,6 +34,33 @@ NY_TZ = ZoneInfo("America/New_York")
 _CACHE: Dict[SupportedSymbol, Tuple[float, "GexProviderPayload"]] = {}
 _CANDLES_CACHE: Dict[Tuple[SupportedSymbol, SupportedTimeframe], Tuple[float, "CandlesProviderPayload"]] = {}
 _LATEST_CANDLE_CACHE: Dict[Tuple[SupportedSymbol, SupportedTimeframe], Tuple[float, "LatestCandlesProviderPayload"]] = {}
+_ZERO_DTE_CACHE: Dict[SupportedSymbol, Tuple[float, "ZeroDteChainPayload"]] = {}
+
+
+@dataclass(frozen=True)
+class OptionQuoteData:
+    contract_symbol: str
+    strike: float
+    option_type: Literal["call", "put"]
+    bid: float
+    ask: float
+    last: float
+    mid: float
+    iv: float
+    delta: float
+    gamma: float
+    open_interest: int
+    volume: int
+
+
+@dataclass(frozen=True)
+class ZeroDteChainPayload:
+    symbol: SupportedSymbol
+    expiration: str
+    spot: float
+    contracts: List[OptionQuoteData]
+    source: DataSource
+    updated_at: str
 
 
 @dataclass(frozen=True)
@@ -832,3 +860,212 @@ async def fetch_latest_candles(
     if cache_ttl > 0:
         _LATEST_CANDLE_CACHE[cache_key] = (now + cache_ttl, payload)
     return payload
+
+
+def _build_mock_0dte_chain(symbol: SupportedSymbol) -> ZeroDteChainPayload:
+    """Realistic offline mock 0DTE option ladder centered around mock spot."""
+    now_utc = datetime.now(timezone.utc)
+    exp_str = now_utc.strftime("%Y-%m-%d")
+    spot = 736.15 if symbol == "SPY" else 675.80
+    center = round(spot)
+    t_years = 3.5 / (252.0 * 6.5)
+    contracts: List[OptionQuoteData] = []
+
+    for offset in range(-8, 9):
+        strike = float(center + offset)
+        iv = 0.14 if symbol == "SPY" else 0.19
+        for opt_type in ("call", "put"):
+            typed_opt: Literal["call", "put"] = "call" if opt_type == "call" else "put"
+            intrinsic = max(0.0, spot - strike) if typed_opt == "call" else max(0.0, strike - spot)
+            dist = abs(spot - strike)
+            extrinsic = max(0.05, 1.35 * math.exp(-0.28 * dist))
+            mid = round(intrinsic + extrinsic, 2)
+            spread = 0.04 if mid > 0.5 else 0.02
+            bid = round(max(0.01, mid - spread / 2), 2)
+            ask = round(mid + spread / 2, 2)
+            gamma = round(calculate_bs_gamma(spot, strike, t_years, iv), 4)
+            delta = round(calculate_bs_delta(spot, strike, t_years, iv, typed_opt), 3)
+            cp = "C" if typed_opt == "call" else "P"
+            occ = f"{symbol}{now_utc.strftime('%y%m%d')}{cp}{int(strike * 1000):08d}"
+            contracts.append(
+                OptionQuoteData(
+                    contract_symbol=occ,
+                    strike=strike,
+                    option_type=typed_opt,
+                    bid=bid,
+                    ask=ask,
+                    last=mid,
+                    mid=mid,
+                    iv=round(iv, 4),
+                    delta=delta,
+                    gamma=gamma,
+                    open_interest=max(1000, int(18000 * math.exp(-0.18 * dist))),
+                    volume=max(500, int(45000 * math.exp(-0.22 * dist))),
+                )
+            )
+
+    return ZeroDteChainPayload(
+        symbol=symbol,
+        expiration=exp_str,
+        spot=spot,
+        contracts=contracts,
+        source="mock",
+        updated_at=now_utc.isoformat(),
+    )
+
+
+def _fetch_yfinance_0dte_chain_sync(symbol: SupportedSymbol) -> ZeroDteChainPayload:
+    """
+    Fetch near-ATM 0DTE (front expiration) calls & puts with bid/ask/mid/delta/gamma
+    for paper trading execution and mark-to-market pricing.
+    """
+    import yfinance as yf
+
+    ticker = yf.Ticker(symbol)
+    fast_info = dict(ticker.fast_info) if ticker.fast_info else {}
+    spot = (
+        _safe_float(fast_info.get("lastPrice"))
+        or _safe_float(fast_info.get("regularMarketPrice"))
+        or _safe_float(fast_info.get("previousClose"))
+    )
+    if spot is None:
+        raise ValueError(f"No valid spot price for {symbol}")
+
+    expirations = list(ticker.options or [])
+    if not expirations:
+        raise ValueError(f"No expirations found for {symbol}")
+
+    exp_str = expirations[0]
+    now_utc = datetime.now(timezone.utc)
+    t_years = _years_to_expiry(exp_str, now_utc)
+    chain = ticker.option_chain(exp_str)
+    risk_free_rate = float(os.getenv("GEX_RISK_FREE_RATE", "0.045"))
+
+    # Keep ±10 strikes (~±1.5% on SPY/QQQ) around spot for a clean trading ladder
+    strike_window = 10.0 if symbol == "SPY" else 12.0
+    lower_bound = spot - strike_window
+    upper_bound = spot + strike_window
+
+    strike_iv: Dict[float, float] = {}
+    atm_ivs: List[float] = []
+    for df in (chain.calls, chain.puts):
+        if df is None or df.empty:
+            continue
+        for row in df.itertuples(index=False):
+            k = _safe_float(getattr(row, "strike", None))
+            iv = _safe_float(getattr(row, "impliedVolatility", None))
+            if k is None or k < lower_bound or k > upper_bound:
+                continue
+            if iv is not None and 0.02 <= iv <= 3.0:
+                strike_iv.setdefault(round(k, 2), iv)
+                if abs(k - spot) <= 4.0:
+                    atm_ivs.append(iv)
+
+    median_iv = statistics.median(atm_ivs) if atm_ivs else 0.15
+    contracts: List[OptionQuoteData] = []
+
+    for opt_type, df in (("call", chain.calls), ("put", chain.puts)):
+        if df is None or df.empty:
+            continue
+        typed_opt: Literal["call", "put"] = "call" if opt_type == "call" else "put"
+        for row in df.itertuples(index=False):
+            strike = _safe_float(getattr(row, "strike", None))
+            if strike is None or strike < lower_bound or strike > upper_bound:
+                continue
+
+            contract_sym = str(getattr(row, "contractSymbol", "") or "").strip()
+            bid = _safe_float(getattr(row, "bid", None)) or 0.0
+            ask = _safe_float(getattr(row, "ask", None)) or 0.0
+            last = _safe_float(getattr(row, "lastPrice", None)) or 0.0
+
+            # Graceful pricing fallback when quotes are zeroed after-hours
+            if bid > 0 and ask >= bid:
+                mid = round((bid + ask) / 2.0, 2)
+            elif last > 0:
+                mid = round(last, 2)
+                spread = 0.04 if mid >= 0.5 else 0.02
+                bid = round(max(0.01, mid - spread / 2.0), 2)
+                ask = round(mid + spread / 2.0, 2)
+            else:
+                intrinsic = max(0.0, spot - strike) if typed_opt == "call" else max(0.0, strike - spot)
+                mid = round(max(0.05, intrinsic + 0.05), 2)
+                bid = round(max(0.01, mid - 0.02), 2)
+                ask = round(mid + 0.02, 2)
+
+            raw_iv = _safe_float(getattr(row, "impliedVolatility", None))
+            iv = (
+                raw_iv
+                if (raw_iv is not None and 0.02 <= raw_iv <= 3.0)
+                else strike_iv.get(round(strike, 2), median_iv)
+            )
+            gamma = round(
+                calculate_bs_gamma(spot, strike, t_years, iv, risk_free_rate), 4
+            )
+            delta = round(
+                calculate_bs_delta(spot, strike, t_years, iv, typed_opt, risk_free_rate),
+                3,
+            )
+
+            contracts.append(
+                OptionQuoteData(
+                    contract_symbol=contract_sym,
+                    strike=round(strike, 2),
+                    option_type=typed_opt,
+                    bid=round(bid, 2),
+                    ask=round(ask, 2),
+                    last=round(last if last > 0 else mid, 2),
+                    mid=mid,
+                    iv=round(iv, 4),
+                    delta=delta,
+                    gamma=gamma,
+                    open_interest=_safe_int(getattr(row, "openInterest", 0)),
+                    volume=_safe_int(getattr(row, "volume", 0)),
+                )
+            )
+
+    if not contracts:
+        raise ValueError(f"No near-ATM 0DTE contracts found for {symbol}")
+
+    contracts.sort(key=lambda c: (c.option_type, c.strike))
+    return ZeroDteChainPayload(
+        symbol=symbol,
+        expiration=exp_str,
+        spot=round(spot, 2),
+        contracts=contracts,
+        source="delayed_api",
+        updated_at=now_utc.isoformat(),
+    )
+
+
+async def fetch_0dte_options_chain(symbol: SupportedSymbol) -> ZeroDteChainPayload:
+    """
+    Fetch near-ATM 0DTE option contracts with a 15s TTL cache and mock fallback.
+    """
+    force_mock = os.getenv("USE_MOCK_DATA", "false").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+    if force_mock:
+        return _build_mock_0dte_chain(symbol)
+
+    cache_ttl = max(0.0, float(os.getenv("OPTIONS_0DTE_CACHE_TTL_SECONDS", "15")))
+    now = time.monotonic()
+    cached = _ZERO_DTE_CACHE.get(symbol)
+    if cache_ttl > 0 and cached is not None:
+        expires_at, payload = cached
+        if now < expires_at:
+            return payload
+
+    try:
+        payload = await asyncio.to_thread(_fetch_yfinance_0dte_chain_sync, symbol)
+        if cache_ttl > 0:
+            _ZERO_DTE_CACHE[symbol] = (now + cache_ttl, payload)
+        return payload
+    except Exception as exc:
+        logger.warning(
+            "0DTE options fetch failed for %s (%s); falling back to mock chain.",
+            symbol,
+            exc,
+        )
+        return _build_mock_0dte_chain(symbol)

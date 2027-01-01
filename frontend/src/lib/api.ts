@@ -7,6 +7,7 @@ import type {
   SymbolTicker,
   Timeframe,
 } from '@/types/gex';
+import type { ZeroDteChainData } from '@/types/paper';
 
 const DEFAULT_API_URL = 'http://localhost:8000';
 
@@ -297,6 +298,45 @@ export async function fetchLiveNews(
 
     const data = (await response.json()) as NewsFeedData;
     if (!data || !Array.isArray(data.items)) {
+      return null;
+    }
+
+    return data;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timeoutId);
+    externalSignal?.removeEventListener('abort', onExternalAbort);
+  }
+}
+
+export async function fetchZeroDteChain(
+  symbol: SymbolTicker,
+  externalSignal?: AbortSignal,
+): Promise<ZeroDteChainData | null> {
+  const url = `${getApiBaseUrl()}/api/options/0dte?symbol=${encodeURIComponent(
+    symbol,
+  )}`;
+  const timeoutController = new AbortController();
+  const timeoutId = setTimeout(() => timeoutController.abort(), 12000);
+
+  const onExternalAbort = () => timeoutController.abort();
+  externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
+
+  try {
+    const response = await fetch(url, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      cache: 'no-store',
+      signal: timeoutController.signal,
+    });
+
+    if (!response.ok) {
+      return null;
+    }
+
+    const data = (await response.json()) as ZeroDteChainData;
+    if (!data || !Array.isArray(data.contracts) || data.contracts.length === 0) {
       return null;
     }
 
